@@ -48,11 +48,14 @@ Then open `http://localhost:8000`
 3. Add tags to help organize (click suggestions or type your own)
 4. Click **Save Recipe**
 
-### Using the Bookmarklet
+### Using the Bookmarklet (most reliable)
 
-1. Click the menu (⋯) > **Get Bookmarklet**
-2. Drag the button to your bookmarks bar
-3. When you find a recipe online, click the bookmark to save it
+1. Drag the **Save Recipe** button in the app's header to your bookmarks bar
+2. When you're on a recipe page, click the bookmark. The recipe opens in Ivy's Recipes, ready to review and save
+
+The bookmarklet reads the recipe straight from the page you're viewing, so it works on sites that block automated fetching (NYT Cooking, Allrecipes, etc.) and with sites you're logged in to. If you set up the bookmarklet before December 2026, drag it to your bookmarks bar again to get the new version.
+
+Pasting a URL into **Import from URL** is best-effort only: many big recipe sites block it.
 
 ### Installing the App
 
