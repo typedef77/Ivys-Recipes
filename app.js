@@ -739,13 +739,14 @@
     // ============================================
 
     const CORS_PROXIES = [
+        (url) => `https://corsproxy.dev/?url=${encodeURIComponent(url)}`,
         (url) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-        (url) => `https://corsproxy.io/?${encodeURIComponent(url)}`,
         (url) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`
     ];
 
     async function fetchRecipeFromUrl(url) {
         let lastError = null;
+        let wasBlocked = false;
 
         for (const makeProxyUrl of CORS_PROXIES) {
             try {
@@ -770,6 +771,13 @@
                     throw new Error('Empty response');
                 }
 
+                // Detect Cloudflare / bot-protection challenge pages
+                if (html.includes('cf-browser-verification') || html.includes('cf_chl_') ||
+                    html.includes('Just a moment') || html.includes('Enable JavaScript and cookies') ||
+                    html.includes('challenge-platform')) {
+                    throw new Error('BLOCKED');
+                }
+
                 const recipe = parseRecipeFromHtml(html, url);
                 if (recipe.title) {
                     return recipe;
@@ -777,12 +785,16 @@
                 throw new Error('No recipe data found');
             } catch (error) {
                 lastError = error;
+                if (error.message === 'BLOCKED') wasBlocked = true;
                 console.warn(`Proxy failed for ${url}:`, error.message);
                 continue;
             }
         }
 
-        throw lastError || new Error('All proxies failed');
+        if (wasBlocked) {
+            throw new Error('This site blocks automated access (e.g. NYT Cooking). Try copying the recipe manually.');
+        }
+        throw lastError || new Error('Could not fetch recipe — the site may be unavailable or block imports.');
     }
 
     function parseRecipeFromHtml(html, sourceUrl) {
