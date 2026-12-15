@@ -738,11 +738,15 @@
     // URL Recipe Extraction
     // ============================================
 
+    // Best-effort server-side fetch. Many big recipe sites (NYT Cooking, Allrecipes, etc.)
+    // block automated fetchers, so the reliable path is the "Save Recipe" bookmarklet,
+    // which extracts the recipe in the user's own browser (see setupBookmarklet).
+    // corsproxy.io (keyless URLs removed) and api.codetabs.com (offline) were dropped.
     const CORS_PROXIES = [
-        (url) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-        (url) => `https://corsproxy.io/?${encodeURIComponent(url)}`,
-        (url) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`
+        (url) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`
     ];
+
+    const FETCH_FAILED_MESSAGE = "Couldn't fetch this site automatically. Open the recipe page and click your \u201cSave Recipe\u201d bookmark instead.";
 
     async function fetchRecipeFromUrl(url) {
         let lastError = null;
@@ -771,7 +775,9 @@
                 }
 
                 const recipe = parseRecipeFromHtml(html, url);
-                if (recipe.title) {
+                // Require actual recipe content, not just a title: block/captcha pages
+                // ("Access denied", "Just a moment...") otherwise get saved as recipes.
+                if (recipe.title && (recipe.ingredients || recipe.instructions)) {
                     return recipe;
                 }
                 throw new Error('No recipe data found');
@@ -782,7 +788,8 @@
             }
         }
 
-        throw lastError || new Error('All proxies failed');
+        console.warn('All fetch attempts failed:', lastError && lastError.message);
+        throw new Error(FETCH_FAILED_MESSAGE);
     }
 
     function parseRecipeFromHtml(html, sourceUrl) {
@@ -2272,11 +2279,51 @@
         openModal(elements.modalView);
     }
 
+    // Runs on the recipe page itself (in the user's browser, with their own logins such as
+    // an NYT Cooking subscription), finds the schema.org Recipe data and sends it to the app
+    // in the URL hash. This avoids CORS proxies, which most recipe sites now block.
+    // Must stay self-contained: it is serialized into a javascript: URL.
+    function bookmarkletMain(appUrl) {
+        var KEYS = ['name', 'image', 'recipeYield', 'prepTime', 'cookTime', 'totalTime',
+            'recipeIngredient', 'ingredients', 'recipeInstructions', 'recipeCategory', 'recipeCuisine'];
+        function isRecipe(t) {
+            return t === 'Recipe' || (Array.isArray(t) && t.indexOf('Recipe') > -1);
+        }
+        function find(d) {
+            if (!d || typeof d !== 'object') return null;
+            if (Array.isArray(d)) {
+                for (var i = 0; i < d.length; i++) { var r = find(d[i]); if (r) return r; }
+                return null;
+            }
+            if (isRecipe(d['@type'])) return d;
+            return find(d['@graph']) || find(d.mainEntity) || find(d.mainEntityOfPage);
+        }
+        var recipe = null;
+        var scripts = document.querySelectorAll('script[type="application/ld+json"]');
+        for (var i = 0; i < scripts.length && !recipe; i++) {
+            try { recipe = find(JSON.parse(scripts[i].textContent)); } catch (e) { /* skip bad JSON */ }
+        }
+        var payload = { u: location.href };
+        if (recipe) {
+            // Copy only the fields the app uses (drops large review/rating arrays)
+            payload.ld = {};
+            KEYS.forEach(function (k) { if (recipe[k] != null) payload.ld[k] = recipe[k]; });
+        } else {
+            var micro = document.querySelector('[itemtype*="schema.org/Recipe"]');
+            if (micro) payload.h = micro.outerHTML.slice(0, 150000);
+        }
+        var og = document.querySelector('meta[property="og:image"]');
+        if (og && og.content) payload.img = og.content;
+        payload.t = document.title;
+        // Named window so an already-open app tab gets reused
+        window.open(appUrl + '#import=' + encodeURIComponent(JSON.stringify(payload)), 'ivys_recipes');
+    }
+
     function setupBookmarklet() {
         const appUrl = window.location.href.split('?')[0].split('#')[0];
-        // Use a named window 'ivys_recipes' so the same tab gets reused if already open
-        const bookmarkletCode = `javascript:(function(){window.open('${appUrl}?url='+encodeURIComponent(window.location.href),'ivys_recipes')})()`;
-        elements.bookmarkletDrag.href = bookmarkletCode;
+        const code = `(${bookmarkletMain.toString()})(${JSON.stringify(appUrl)})`;
+        // Percent-encode: browsers percent-decode javascript: URLs before running them
+        elements.bookmarkletDrag.href = 'javascript:' + encodeURIComponent(code);
     }
 
     function openModal(modal) {
@@ -2425,6 +2472,87 @@
         }
     }
 
+    function fillRecipeForm(recipe, url) {
+        document.getElementById('recipe-title').value = normalizeTitle(recipe.title) || '';
+        document.getElementById('recipe-image').value = recipe.image || '';
+        document.getElementById('recipe-servings').value = recipe.servings || '';
+        document.getElementById('recipe-prep-time').value = recipe.prepTime || '';
+        document.getElementById('recipe-cook-time').value = recipe.cookTime || '';
+        document.getElementById('recipe-tags').value = cleanTags(recipe.tags || []).join(', ');
+        document.getElementById('recipe-ingredients').value = recipe.ingredients || '';
+        document.getElementById('recipe-instructions').value = recipe.instructions || '';
+        document.getElementById('recipe-source').value = recipe.source || '';
+        document.getElementById('recipe-url').value = recipe.url || url;
+
+        if (recipe.image) {
+            elements.imagePreview.style.backgroundImage = `url(${recipe.image})`;
+            elements.imagePreview.hidden = false;
+        }
+    }
+
+    // Build a recipe from the payload the bookmarklet put in the URL hash
+    function recipeFromBookmarkletPayload(payload) {
+        const url = payload.u || '';
+        let recipe;
+        if (payload.ld && typeof payload.ld === 'object') {
+            recipe = {
+                title: '', image: '', servings: '', prepTime: '', cookTime: '',
+                ingredients: '', instructions: '', notes: '', source: '', url, tags: []
+            };
+            extractFromJsonLd(payload.ld, recipe);
+        } else if (typeof payload.h === 'string' && payload.h) {
+            recipe = parseRecipeFromHtml(payload.h, url);
+        } else {
+            return null;
+        }
+        if (recipe.servings != null) recipe.servings = String(recipe.servings);
+        if (!recipe.image && payload.img) recipe.image = payload.img;
+        if (!recipe.title && payload.t) recipe.title = payload.t;
+        return recipe;
+    }
+
+    function handleImportHash() {
+        const hash = window.location.hash || '';
+        if (!hash.startsWith('#import=')) return false;
+
+        // Clear the hash right away so a reload doesn't re-import
+        window.history.replaceState({}, '', window.location.pathname + window.location.search);
+
+        let payload;
+        try {
+            payload = JSON.parse(decodeURIComponent(hash.slice('#import='.length)));
+        } catch (e) {
+            console.error('Bad import payload:', e);
+            showToast("Couldn't read that recipe. Try again from the recipe page.");
+            return true;
+        }
+
+        let recipe = null;
+        try {
+            recipe = recipeFromBookmarkletPayload(payload || {});
+        } catch (e) {
+            console.error('Failed to parse bookmarklet recipe:', e);
+        }
+
+        openAddModal(true);
+        if (recipe && (recipe.ingredients || recipe.instructions)) {
+            elements.recipeFetchUrl.value = recipe.url || '';
+            fillRecipeForm(recipe, recipe.url || '');
+            showToast('Recipe imported! Review and save.');
+        } else if (payload && payload.u) {
+            // The page had no structured recipe data (we already looked at the real page,
+            // so a proxy fetch wouldn't find any either). Prefill what we have.
+            elements.recipeFetchUrl.value = payload.u;
+            fillRecipeForm({
+                title: (recipe && recipe.title) || payload.t || '',
+                image: (recipe && recipe.image) || payload.img || '',
+                url: payload.u
+            }, payload.u);
+            showToast('No recipe details found on that page. Fill in the rest below.');
+        }
+        return true;
+    }
+
     async function handleFetchUrl() {
         const url = elements.recipeFetchUrl.value.trim();
         if (!url) {
@@ -2437,23 +2565,7 @@
 
         try {
             const recipe = await fetchRecipeFromUrl(url);
-
-            document.getElementById('recipe-title').value = normalizeTitle(recipe.title) || '';
-            document.getElementById('recipe-image').value = recipe.image || '';
-            document.getElementById('recipe-servings').value = recipe.servings || '';
-            document.getElementById('recipe-prep-time').value = recipe.prepTime || '';
-            document.getElementById('recipe-cook-time').value = recipe.cookTime || '';
-            document.getElementById('recipe-tags').value = cleanTags(recipe.tags || []).join(', ');
-            document.getElementById('recipe-ingredients').value = recipe.ingredients || '';
-            document.getElementById('recipe-instructions').value = recipe.instructions || '';
-            document.getElementById('recipe-source').value = recipe.source || '';
-            document.getElementById('recipe-url').value = recipe.url || url;
-
-            if (recipe.image) {
-                elements.imagePreview.style.backgroundImage = `url(${recipe.image})`;
-                elements.imagePreview.hidden = false;
-            }
-
+            fillRecipeForm(recipe, url);
             showToast('Recipe fetched! Review and save.');
         } catch (error) {
             showToast(error.message);
@@ -5614,6 +5726,12 @@
         try { setupAuthOverlay(); } catch (e) { console.error('setupAuthOverlay error:', e); }
         try { setupCollapsibleSections(); } catch (e) { console.error('setupCollapsibleSections error:', e); }
         try { loadViewModePreference(); } catch (e) { console.error('loadViewModePreference error:', e); }
+        try {
+            window.addEventListener('hashchange', () => {
+                try { handleImportHash(); } catch (e) { console.error('handleImportHash error:', e); }
+            });
+            handleImportHash();
+        } catch (e) { console.error('handleImportHash error:', e); }
         try { checkUrlParams(); } catch (e) { console.error('checkUrlParams error:', e); }
         try { handleSharedFiles(); } catch (e) { console.error('handleSharedFiles error:', e); }
         try { registerServiceWorker(); } catch (e) { console.error('registerServiceWorker error:', e); }
