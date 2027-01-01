@@ -1,6 +1,6 @@
 // Ivy's Recipes - Service Worker
 // Uses stale-while-revalidate for app files to ensure updates are always fetched
-const CACHE_NAME = 'ivys-recipes-v39';
+const CACHE_NAME = 'ivys-recipes-v40';
 
 // Core app files that should use stale-while-revalidate strategy
 const APP_FILES = [

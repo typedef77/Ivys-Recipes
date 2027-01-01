@@ -318,7 +318,7 @@
     }
 
     function renderAll() {
-        [renderRecipes, renderTagsFilter, renderFolders, renderMealPlans].forEach(render => {
+        [renderRecipes, renderTagsFilter, renderFolders, renderMealPlans, renderShoppingList].forEach(render => {
             try {
                 render();
             } catch (e) {
@@ -447,6 +447,8 @@
 
     // Firebase serializes empty arrays as null on round-trip.
     // This ensures every plan always has a valid days object with proper arrays.
+    const MEAL_PLAN_DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+
     function normalizeMealPlan(plan) {
         const d = plan.days || {};
         return {
@@ -1344,12 +1346,11 @@
         // Meal Plan Header Actions
         mealPlanActions: document.getElementById('meal-plan-actions'),
         btnRenameMealPlan: document.getElementById('btn-rename-meal-plan'),
-        btnCopyIngredients: document.getElementById('btn-copy-ingredients'),
-        // Ingredients Modal
-        modalIngredients: document.getElementById('modal-ingredients'),
-        ingredientsModalTitle: document.getElementById('ingredients-modal-title'),
-        ingredientsListTextarea: document.getElementById('ingredients-list-textarea'),
-        btnCopyIngredientsModal: document.getElementById('btn-copy-ingredients-modal'),
+        btnShoppingList: document.getElementById('btn-shopping-list'),
+        // Shopping list
+        modalShopping: document.getElementById('modal-shopping'),
+        shoppingItems: document.getElementById('shopping-items'),
+        shoppingAddInput: document.getElementById('shopping-add-input'),
         // Recipe Picker Modal
         modalRecipePicker: document.getElementById('modal-recipe-picker'),
         recipePickerTitle: document.getElementById('recipe-picker-title'),
@@ -4055,63 +4056,303 @@
         return true;
     }
 
-    function showIngredientsModal(planId) {
-        const mealPlans = getMealPlans();
-        const plan = mealPlans.find(p => p.id === planId);
-        if (!plan) return;
+    // ============================================
+    // Shopping List
+    // ============================================
 
-        const recipes = getRecipes();
-        const allIngredients = [];
-        const dayOrder = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
-        const dayNames = { monday: 'Monday', tuesday: 'Tuesday', wednesday: 'Wednesday', thursday: 'Thursday', friday: 'Friday', saturday: 'Saturday', sunday: 'Sunday' };
+    const FRACTIONS = {
+        '¼': '1/4', '½': '1/2', '¾': '3/4', '⅓': '1/3', '⅔': '2/3', '⅛': '1/8', '⅜': '3/8',
+        '⅝': '5/8', '⅞': '7/8', '⅙': '1/6', '⅚': '5/6', '⅕': '1/5', '⅖': '2/5', '⅗': '3/5', '⅘': '4/5'
+    };
 
-        dayOrder.forEach(day => {
-            const dayRecipes = plan.days[day] || [];
-            if (dayRecipes.length > 0) {
-                allIngredients.push(`=== ${dayNames[day]} ===`);
-                dayRecipes.forEach(recipeId => {
-                    const recipe = recipes.find(r => r.id === recipeId);
-                    if (recipe) {
-                        allIngredients.push(`\n${recipe.title}:`);
-                        if (recipe.ingredients) {
-                            allIngredients.push(recipe.ingredients);
-                        }
-                    }
-                });
-                allIngredients.push(''); // Empty line between days
+    // name: how it's shown; to/factor: converted to a smaller unit so amounts can be added up
+    const UNITS = [
+        { match: /^(?:teaspoons?|tsps?)$/i, name: 'tsp' },
+        { match: /^(?:tablespoons?|tbsps?|tbs)$/i, name: 'tbsp' },
+        { match: /^cups?$/i, name: 'cup', plural: 'cups' },
+        { match: /^(?:grams?|gr?|gms?)$/i, name: 'g' },
+        { match: /^(?:kilograms?|kgs?|kilos?)$/i, name: 'g', factor: 1000 },
+        { match: /^(?:millilit(?:er|re)s?|mls?)$/i, name: 'ml' },
+        { match: /^(?:lit(?:er|re)s?|l)$/i, name: 'ml', factor: 1000 },
+        { match: /^(?:ounces?|ozs?)$/i, name: 'oz' },
+        { match: /^(?:pounds?|lbs?)$/i, name: 'lb' },
+        { match: /^cloves?$/i, name: 'clove', plural: 'cloves' },
+        { match: /^pinch(?:es)?$/i, name: 'pinch', plural: 'pinches' },
+        { match: /^bunch(?:es)?$/i, name: 'bunch', plural: 'bunches' },
+        { match: /^sprigs?$/i, name: 'sprig', plural: 'sprigs' },
+        { match: /^sticks?$/i, name: 'stick', plural: 'sticks' },
+        { match: /^slices?$/i, name: 'slice', plural: 'slices' },
+        // Containers: "1 can tomatoes" must never be added to "2 tomatoes"
+        { match: /^(?:cans?|tins?)$/i, name: 'can', plural: 'cans', container: true },
+        { match: /^jars?$/i, name: 'jar', plural: 'jars', container: true },
+        { match: /^(?:packages?|packets?|packs?|pkgs?)$/i, name: 'pack', plural: 'packs', container: true },
+        { match: /^bottles?$/i, name: 'bottle', plural: 'bottles', container: true }
+    ];
+
+    // Words that don't change what you'd buy. Anything doubtful (e.g. "ground", "dried") is
+    // left out on purpose: two separate lines are better than a wrong total.
+    const PREP_WORDS = new Set(['fresh', 'freshly', 'large', 'medium', 'small', 'chopped', 'minced', 'diced',
+        'sliced', 'grated', 'finely', 'roughly', 'coarsely', 'thinly', 'peeled', 'melted', 'softened', 'heaped', 'level']);
+    const LEADING_ADJECTIVES = new Set([...PREP_WORDS, 'boneless', 'skinless', 'bone-in', 'skin-on', 'ripe', 'dry', 'cooked', 'raw', 'lean', 'whole']);
+
+    const NUMBER = '(?:\\d+\\s+\\d+/\\d+|\\d+/\\d+|\\d+(?:\\.\\d+)?)';
+    const QUANTITY = new RegExp(`^(${NUMBER})(?:\\s*(?:-|–|to)\\s*(${NUMBER}))?(?![\\d%/])\\s*`, 'i');
+
+    function toNumber(text) {
+        return text.trim().split(/\s+/).reduce((sum, part) => {
+            const [top, bottom] = part.split('/');
+            return sum + (bottom ? top / bottom : Number(top));
+        }, 0);
+    }
+
+    function singular(word) {
+        if (/(?:ss|us|is)$/.test(word) || word.length < 4) return word;
+        if (/ies$/.test(word)) return word.replace(/ies$/, 'y');
+        if (/(?:o|ch|sh|x|ss)es$/.test(word)) return word.replace(/es$/, '');
+        return word.replace(/s$/, '');
+    }
+
+    function plural(name) {
+        if (/s$/.test(name)) return name;
+        if (/[^aeiou]y$/.test(name)) return name.replace(/y$/, 'ies');
+        return name + (/(?:tomato|potato|mango|ch|sh|x)$/.test(name) ? 'es' : 's');
+    }
+
+    // Split a line such as "2 large onions, diced" into an amount and what it is.
+    // `unclear` lines are listed exactly as written and never added together.
+    function parseIngredient(line) {
+        const original = line.replace(/^[▢☐□•*]\s*|^[-–]\s+/, '').replace(/\s+/g, ' ').trim();
+        const unclear = { original, unclear: true, key: original.toLowerCase() };
+
+        let rest = original
+            .replace(/(\d)?\s*([¼½¾⅓⅔⅛⅜⅝⅞⅙⅚⅕⅖⅗⅘])/g, (m, whole, f) => (whole ? whole + ' ' : m.startsWith(' ') ? ' ' : '') + FRACTIONS[f])
+            .replace(/⁄/g, '/')
+            .replace(/^(\d+),(\d{3})(?!\d)/, '$1$2').replace(/^(\d+),(\d{1,2})(?!\d)/, '$1.$2') // 1,000 g and 1,5 kg
+            .replace(/\([^()]*\)/g, ' ').replace(/\([^()]*\)/g, ' ').replace(/[()]/g, ' ')
+            .replace(/\s+/g, ' ').trim();
+
+        let quantity = null;
+        const amount = rest.match(QUANTITY);
+        if (amount) {
+            quantity = toNumber(amount[2] || amount[1]); // for "2-3" buy enough for 3
+            rest = rest.slice(amount[0].length);
+        }
+        // "1 tsp each salt and cumin", "2 x 400g tins", "1-inch piece of ginger"
+        if (/\beach\b/i.test(rest) || (amount && /^(?:[-x×+]|inch|cm|mm|")/i.test(rest)) || !Number.isFinite(quantity ?? 0)) {
+            return unclear;
+        }
+        // "1 14-oz can tomatoes"
+        if (amount) rest = rest.replace(/^\d+(?:\.\d+)?[- ]?(?:oz|ounces?|g|ml)\b[. -]*(?=(?:cans?|tins?|jars?|pack\w*|bottles?)\b)/i, '');
+
+        let unit = null;
+        const unitWord = amount && rest.match(/^([a-z]+)\.?(?=[\s/,]|$)/i);
+        if (unitWord) {
+            unit = UNITS.find(u => u.match.test(unitWord[1])) || null;
+            if (unit) {
+                // also drop a second measurement: "600g / 1.3lb chicken"
+                rest = rest.slice(unitWord[0].length)
+                    .replace(new RegExp(`^\\s*/\\s*${NUMBER}\\s*[a-z]+\\b\\.?`, 'i'), '')
+                    .replace(/^\s*of\b/i, '').trim();
             }
+        }
+
+        const words = (text) => text.toLowerCase().split(/[\s,]+/).filter(Boolean);
+        const [beforeComma] = rest.split(',');
+        // "onion, diced" -> "onion", but keep "boneless, skinless chicken thighs" whole
+        if (words(beforeComma).some(word => !LEADING_ADJECTIVES.has(word))) rest = beforeComma;
+
+        const name = words(rest.replace(/\b(?:to taste|for (?:serving|garnish|frying|greasing|dusting)|as needed|plus (?:more|extra)\b.*|optional)\b/gi, ' '))
+            .filter(word => !PREP_WORDS.has(word))
+            .join(' ')
+            .replace(/[.;:]+$/, '');
+        if (!name) return unclear;
+
+        let key = name.split(' ').map((word, i, all) => (i === all.length - 1 ? singular(word) : word)).join(' ');
+        if (!unit && quantity !== null && / clove$/.test(key)) { // "3 garlic cloves" = "3 cloves garlic"
+            key = key.replace(/ clove$/, '');
+            return { original, quantity, unit: 'clove', name: key, key };
+        }
+        return {
+            original,
+            quantity: quantity === null ? null : quantity * (unit?.factor || 1),
+            unit: unit ? unit.name : '',
+            name,
+            key: unit?.container ? `${unit.name} ${key}` : key
+        };
+    }
+
+    function formatQuantity(value) {
+        const whole = Math.floor(value + 0.01);
+        const part = value - whole;
+        if (part < 0.02) return String(whole);
+        const fraction = Object.entries(FRACTIONS).find(([, text]) => Math.abs(toNumber(text) - part) < 0.01);
+        if (fraction) return (whole || '') + fraction[0];
+        return String(Math.round(value * 100) / 100);
+    }
+
+    function formatAmount(quantity, unitName) {
+        if ((unitName === 'g' || unitName === 'ml') && quantity >= 1000) {
+            return `${Math.round(quantity / 10) / 100} ${unitName === 'g' ? 'kg' : 'l'}`;
+        }
+        const unit = UNITS.find(u => u.name === unitName);
+        const label = unit && unit.plural && quantity > 1 ? unit.plural : unitName;
+        return `${formatQuantity(quantity)} ${label}`.trim();
+    }
+
+    // Returns [{ label, sources }] with matching ingredients added together
+    function buildShoppingItems(plan) {
+        const groups = new Map();
+        MEAL_PLAN_DAYS.forEach(day => {
+            (plan.days[day] || []).forEach(recipeId => {
+                const recipe = getRecipeById(recipeId);
+                if (!recipe) return;
+                toCookingLines(recipe.ingredients).filter(line => !line.isHeading).forEach(line => {
+                    const item = parseIngredient(line.text);
+                    const groupKey = (item.unclear ? '=' : '') + item.key;
+                    if (!groups.has(groupKey)) groups.set(groupKey, []);
+                    groups.get(groupKey).push({ ...item, recipe: recipe.title });
+                });
+            });
         });
 
-        const ingredientsText = allIngredients.join('\n').trim();
+        return Array.from(groups.values()).map(items => {
+            const first = items[0];
+            const sources = items.map(item => ({ recipe: item.recipe, original: item.original }));
+            const sortBy = first.name || first.key;
+            if (items.length === 1) return { label: first.original, sources, sortBy };
+            if (first.unclear) return { label: `${first.original} (×${items.length})`, sources, sortBy };
 
-        if (!ingredientsText) {
-            showToast('No ingredients - add recipes to your meal plan first');
+            const totals = new Map();
+            items.filter(item => item.quantity !== null).forEach(item => {
+                totals.set(item.unit, (totals.get(item.unit) || 0) + item.quantity);
+            });
+            const amounts = Array.from(totals, ([unit, quantity]) => formatAmount(quantity, unit));
+            if (amounts.length && items.some(item => item.quantity === null)) amounts.push('a little extra');
+
+            const justCounted = totals.size === 1 && totals.has('');
+            const name = justCounted ? (totals.get('') > 1 ? plural(singularName(first)) : singularName(first)) : first.name;
+            const label = `${amounts.join(' + ')} ${name}`.trim();
+            return { label: label.charAt(0).toUpperCase() + label.slice(1), sources, sortBy };
+        }).sort((a, b) => a.sortBy.localeCompare(b.sortBy));
+    }
+
+    function singularName(item) {
+        return item.name.split(' ').map((word, i, all) => (i === all.length - 1 ? singular(word) : word)).join(' ');
+    }
+
+    let shoppingPlanId = null;
+
+    // Ticks and extra items are stored on the meal plan, so they sync between devices
+    function getShoppingState(plan) {
+        const shopping = plan.shopping || {};
+        return { ticked: shopping.ticked || [], extras: shopping.extras || [] };
+    }
+
+    function getShoppingList(plan) {
+        const { ticked, extras } = getShoppingState(plan);
+        return [
+            ...extras.map(text => ({ label: text, sources: [], isExtra: true })),
+            ...buildShoppingItems(plan)
+        ].map(item => ({ ...item, ticked: ticked.includes(item.label) }));
+    }
+
+    function updateShopping(change) {
+        const mealPlans = getMealPlans();
+        const plan = mealPlans.find(p => p.id === shoppingPlanId);
+        if (!plan) return;
+        const next = { ...getShoppingState(plan), ...change(getShoppingState(plan)) };
+        plan.shopping = next;
+        // Forget ticks for things that are no longer on the list
+        const labels = getShoppingList(plan).map(item => item.label);
+        plan.shopping = { ...next, ticked: next.ticked.filter(label => labels.includes(label)) };
+        plan.updatedAt = new Date().toISOString();
+        saveMealPlans(mealPlans);
+        renderShoppingList();
+    }
+
+    function openShoppingList(planId) {
+        shoppingPlanId = planId;
+        elements.shoppingAddInput.value = '';
+        openModal(elements.modalShopping);
+        renderShoppingList();
+    }
+
+    function renderShoppingList() {
+        if (elements.modalShopping.hidden) return;
+        const plan = getMealPlans().find(p => p.id === shoppingPlanId);
+        if (!plan) { // deleted on another device
+            closeModal(elements.modalShopping);
             return;
         }
 
-        // Update modal
-        if (elements.ingredientsModalTitle) {
-            elements.ingredientsModalTitle.textContent = `Ingredients: ${plan.name}`;
-        }
-        if (elements.ingredientsListTextarea) {
-            elements.ingredientsListTextarea.value = ingredientsText;
-        }
+        const list = getShoppingList(plan);
+        const renderItem = (item) => {
+            const details = item.sources.length > 1
+                ? item.sources.map(source => `<li>${escapeHtml(source.original)} <em>(${escapeHtml(source.recipe)})</em></li>`).join('')
+                : '';
+            return `
+                <div class="shopping-item ${item.ticked ? 'ticked' : ''}">
+                    <label>
+                        <input type="checkbox" ${item.ticked ? 'checked' : ''}>
+                        <span>
+                            ${escapeHtml(item.label)}
+                            ${item.sources.length === 1 ? `<small>${escapeHtml(item.sources[0].recipe)}</small>` : ''}
+                        </span>
+                    </label>
+                    ${item.isExtra ? '<button type="button" class="btn btn-icon btn-sm shopping-remove" aria-label="Remove item">&times;</button>' : ''}
+                    ${details ? `<details><summary>From ${item.sources.length} places</summary><ul>${details}</ul></details>` : ''}
+                </div>`;
+        };
 
-        // Show modal
-        openModal(elements.modalIngredients);
+        const toBuy = list.filter(item => !item.ticked);
+        const ticked = list.filter(item => item.ticked);
+        document.getElementById('shopping-title').textContent = `Shopping list: ${plan.name}`;
+        elements.shoppingItems.innerHTML =
+            (list.length === 0 ? '<p class="help-text">Nothing here yet. Add recipes to this meal plan, or add items above.</p>' : '') +
+            (list.length > 0 && toBuy.length === 0 ? '<p class="shopping-all-done">All done!</p>' : '') +
+            toBuy.map(renderItem).join('') +
+            (ticked.length ? `<h3 class="shopping-ticked-heading">Got it (${ticked.length})</h3>` : '') +
+            ticked.map(renderItem).join('');
+
+        elements.shoppingItems.querySelectorAll('.shopping-item').forEach((row, i) => {
+            row.dataset.label = [...toBuy, ...ticked][i].label;
+        });
+        document.getElementById('shopping-untick').hidden = ticked.length === 0;
+        document.getElementById('shopping-copy').disabled = toBuy.length === 0;
     }
 
-    function copyIngredientsFromModal() {
-        const text = elements.ingredientsListTextarea?.value || '';
-        if (text) {
-            navigator.clipboard.writeText(text).then(() => {
-                showToast('Ingredients copied to clipboard!');
-            }).catch(() => {
-                // Select all text as fallback
-                elements.ingredientsListTextarea.select();
-                showToast('Press Ctrl+C to copy');
-            });
-        }
+    function setupShoppingList() {
+        elements.shoppingItems.addEventListener('change', (e) => {
+            const label = e.target.closest('.shopping-item').dataset.label;
+            const isTicked = e.target.checked;
+            updateShopping(({ ticked }) => ({
+                ticked: [...ticked.filter(other => other !== label), ...(isTicked ? [label] : [])]
+            }));
+        });
+        elements.shoppingItems.addEventListener('click', (e) => {
+            if (!e.target.closest('.shopping-remove')) return;
+            const label = e.target.closest('.shopping-item').dataset.label;
+            updateShopping(({ extras }) => ({ extras: extras.filter(text => text !== label) }));
+        });
+        document.getElementById('shopping-add-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const text = elements.shoppingAddInput.value.trim();
+            if (!text) return;
+            updateShopping(({ extras }) => ({ extras: extras.includes(text) ? extras : [...extras, text] }));
+            elements.shoppingAddInput.value = '';
+        });
+        document.getElementById('shopping-untick').addEventListener('click', () => updateShopping(() => ({ ticked: [] })));
+        document.getElementById('shopping-copy').addEventListener('click', async () => {
+            const plan = getMealPlans().find(p => p.id === shoppingPlanId);
+            if (!plan) return;
+            try {
+                await navigator.clipboard.writeText(getShoppingList(plan)
+                    .filter(item => !item.ticked).map(item => item.label).join('\n'));
+                showToast('Shopping list copied!');
+            } catch {
+                showToast("Couldn't copy the list on this device");
+            }
+        });
     }
 
     function generateMealPlanSubmenu(recipeId) {
@@ -5424,18 +5665,15 @@
                 }
             });
         }
-        if (elements.btnCopyIngredients) {
-            elements.btnCopyIngredients.addEventListener('click', () => {
+        if (elements.btnShoppingList) {
+            elements.btnShoppingList.addEventListener('click', () => {
                 if (!currentFilter.startsWith('mealplan:')) return;
                 const planId = currentFilter.replace('mealplan:', '');
-                showIngredientsModal(planId);
+                openShoppingList(planId);
             });
         }
 
-        // Ingredients modal copy button
-        if (elements.btnCopyIngredientsModal) {
-            elements.btnCopyIngredientsModal.addEventListener('click', copyIngredientsFromModal);
-        }
+        setupShoppingList();
 
         // Recipe picker search
         if (elements.recipePickerSearch) {

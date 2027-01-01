@@ -283,12 +283,12 @@
                                 </svg>
                                 Rename
                             </button>
-                            <button id="btn-copy-ingredients" class="btn btn-sm btn-primary" title="Copy all ingredients for the week">
+                            <button id="btn-shopping-list" class="btn btn-sm btn-primary">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                                    <polyline points="9 11 12 14 22 4"></polyline>
+                                    <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
                                 </svg>
-                                See Ingredients
+                                Shopping list
                             </button>
                         </div>
                     </div>
@@ -962,30 +962,28 @@ https://cooking.nytimes.com/..."></textarea>
             </div>
         </div>
 
-        <!-- Ingredients List Modal -->
-        <div id="modal-ingredients" class="modal" hidden>
+        <!-- Shopping List Modal -->
+        <div id="modal-shopping" class="modal" hidden>
             <div class="modal-backdrop" data-close-modal></div>
             <div class="modal-content modal-medium">
                 <div class="modal-header">
-                    <h2 id="ingredients-modal-title">Ingredients for the Week</h2>
-                    <div class="modal-actions">
-                        <button type="button" id="btn-copy-ingredients-modal" class="btn btn-primary btn-sm">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                            </svg>
-                            Copy
-                        </button>
-                        <button type="button" class="btn btn-icon modal-close-btn" aria-label="Close">
-                            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <path d="M18 6 6 18M6 6l12 12"></path>
-                            </svg>
-                        </button>
-                    </div>
+                    <h2 id="shopping-title">Shopping list</h2>
+                    <button type="button" class="btn btn-icon modal-close-btn" aria-label="Close">
+                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M18 6 6 18M6 6l12 12"></path>
+                        </svg>
+                    </button>
                 </div>
                 <div class="modal-body">
-                    <p class="help-text" style="margin-bottom: 0.75rem;">Edit the list below to remove items you already have or add extras.</p>
-                    <textarea id="ingredients-list-textarea" rows="20" style="width: 100%; font-family: inherit; font-size: 0.9375rem; line-height: 1.6; padding: 1rem; border: 1px solid var(--color-border); border-radius: var(--radius-md); resize: vertical;"></textarea>
+                    <form id="shopping-add-form" class="url-input-wrapper">
+                        <input type="text" id="shopping-add-input" placeholder="Add something else, e.g. milk" aria-label="Add an item">
+                        <button type="submit" class="btn btn-secondary">Add</button>
+                    </form>
+                    <div class="shopping-actions">
+                        <button type="button" id="shopping-copy" class="btn btn-secondary btn-sm">Copy list</button>
+                        <button type="button" id="shopping-untick" class="btn btn-secondary btn-sm">Untick all</button>
+                    </div>
+                    <div id="shopping-items"></div>
                 </div>
             </div>
         </div>
