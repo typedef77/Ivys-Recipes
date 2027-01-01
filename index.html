@@ -18,7 +18,7 @@
     <!-- Firebase SDK -->
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-storage-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 </head>
 <body>
     <!-- Auth Overlay -->
@@ -39,13 +39,18 @@
                 </div>
             </div>
 
-            <div id="auth-password-section" class="auth-section" hidden>
-                <p class="auth-question">Enter your password:</p>
-                <div class="auth-password-form">
-                    <input type="password" id="auth-password" class="auth-password-input" placeholder="Password...">
-                    <button id="auth-submit-password" class="btn btn-primary">Enter</button>
+            <div id="auth-sign-in-section" class="auth-section" hidden>
+                <p class="auth-question">Sign in</p>
+                <form id="auth-sign-in-form" class="auth-sign-in-form">
+                    <input type="email" id="auth-email" class="auth-password-input" placeholder="Email" aria-label="Email" autocomplete="username" required>
+                    <input type="password" id="auth-password" class="auth-password-input" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
+                    <button type="submit" id="auth-submit-password" class="btn btn-primary">Sign in</button>
+                </form>
+                <p id="auth-sign-in-message" class="auth-sign-in-message" role="status" hidden></p>
+                <div class="auth-links">
+                    <button type="button" id="auth-forgot">Forgot password?</button>
+                    <button type="button" id="auth-cancel">Not now</button>
                 </div>
-                <p id="auth-password-error" class="auth-error" hidden>That's not right. Try again!</p>
             </div>
 
             <div id="auth-not-ivy-section" class="auth-section" hidden>
@@ -284,12 +289,12 @@
                                 </svg>
                                 Rename
                             </button>
-                            <button id="btn-copy-ingredients" class="btn btn-sm btn-primary" title="Copy all ingredients for the week">
+                            <button id="btn-shopping-list" class="btn btn-sm btn-primary">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                                    <polyline points="9 11 12 14 22 4"></polyline>
+                                    <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
                                 </svg>
-                                See Ingredients
+                                Shopping list
                             </button>
                         </div>
                     </div>
@@ -729,6 +734,7 @@
 
                     <div class="view-meta" id="view-meta"></div>
                     <div class="view-tags" id="view-tags"></div>
+                    <button type="button" id="btn-start-cooking" class="btn btn-primary btn-start-cooking">Start cooking</button>
 
                     <div class="view-recipe-columns">
                         <div class="view-section view-column-left" id="view-ingredients-section">
@@ -859,6 +865,42 @@ https://cooking.nytimes.com/..."></textarea>
             </div>
         </div>
 
+        <!-- Cooking Mode -->
+        <dialog id="cooking-mode" class="cooking-mode" aria-labelledby="cooking-title">
+            <header class="cooking-header">
+                <div class="cooking-heading">
+                    <h2 id="cooking-title"></h2>
+                    <p id="cooking-screen-status" role="status"></p>
+                </div>
+                <div class="cooking-controls">
+                    <button type="button" id="cooking-text-smaller" class="btn btn-secondary btn-sm" aria-label="Smaller text">A&minus;</button>
+                    <button type="button" id="cooking-text-larger" class="btn btn-secondary btn-sm" aria-label="Larger text">A+</button>
+                    <button type="button" id="cooking-reset" class="btn btn-secondary btn-sm">Untick all</button>
+                    <button type="button" id="cooking-close" class="btn btn-primary btn-sm">Done</button>
+                </div>
+            </header>
+            <div class="cooking-tabs">
+                <button type="button" data-cooking-tab="ingredients">Ingredients</button>
+                <button type="button" data-cooking-tab="steps">Steps</button>
+            </div>
+            <div class="cooking-columns">
+                <section class="cooking-column cooking-column-ingredients">
+                    <h3>Ingredients <span id="cooking-ingredients-count"></span></h3>
+                    <p id="cooking-servings" class="cooking-servings"></p>
+                    <div id="cooking-ingredients"></div>
+                </section>
+                <section class="cooking-column cooking-column-steps">
+                    <h3>Steps <span id="cooking-steps-count"></span></h3>
+                    <div id="cooking-steps"></div>
+                    <div id="cooking-photos" class="cooking-photos"></div>
+                    <div id="cooking-notes">
+                        <h3>Notes</h3>
+                        <p id="cooking-notes-text" class="cooking-notes-text"></p>
+                    </div>
+                </section>
+            </div>
+        </dialog>
+
         <!-- Photo Lightbox -->
         <div id="photo-lightbox" class="photo-lightbox" hidden>
             <div class="lightbox-backdrop" data-close-lightbox></div>
@@ -926,30 +968,28 @@ https://cooking.nytimes.com/..."></textarea>
             </div>
         </div>
 
-        <!-- Ingredients List Modal -->
-        <div id="modal-ingredients" class="modal" hidden>
+        <!-- Shopping List Modal -->
+        <div id="modal-shopping" class="modal" hidden>
             <div class="modal-backdrop" data-close-modal></div>
             <div class="modal-content modal-medium">
                 <div class="modal-header">
-                    <h2 id="ingredients-modal-title">Ingredients for the Week</h2>
-                    <div class="modal-actions">
-                        <button type="button" id="btn-copy-ingredients-modal" class="btn btn-primary btn-sm">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                            </svg>
-                            Copy
-                        </button>
-                        <button type="button" class="btn btn-icon modal-close-btn" aria-label="Close">
-                            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <path d="M18 6 6 18M6 6l12 12"></path>
-                            </svg>
-                        </button>
-                    </div>
+                    <h2 id="shopping-title">Shopping list</h2>
+                    <button type="button" class="btn btn-icon modal-close-btn" aria-label="Close">
+                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M18 6 6 18M6 6l12 12"></path>
+                        </svg>
+                    </button>
                 </div>
                 <div class="modal-body">
-                    <p class="help-text" style="margin-bottom: 0.75rem;">Edit the list below to remove items you already have or add extras.</p>
-                    <textarea id="ingredients-list-textarea" rows="20" style="width: 100%; font-family: inherit; font-size: 0.9375rem; line-height: 1.6; padding: 1rem; border: 1px solid var(--color-border); border-radius: var(--radius-md); resize: vertical;"></textarea>
+                    <form id="shopping-add-form" class="url-input-wrapper">
+                        <input type="text" id="shopping-add-input" placeholder="Add something else, e.g. milk" aria-label="Add an item">
+                        <button type="submit" class="btn btn-secondary">Add</button>
+                    </form>
+                    <div class="shopping-actions">
+                        <button type="button" id="shopping-copy" class="btn btn-secondary btn-sm">Copy list</button>
+                        <button type="button" id="shopping-untick" class="btn btn-secondary btn-sm">Untick all</button>
+                    </div>
+                    <div id="shopping-items"></div>
                 </div>
             </div>
         </div>

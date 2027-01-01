@@ -22,7 +22,7 @@
     // Initialize Firebase
     let firebaseApp = null;
     let database = null;
-    let storage = null;
+    let auth = null;
     let useCloud = false;
 
     function initFirebase() {
@@ -30,7 +30,9 @@
             if (typeof firebase !== 'undefined') {
                 firebaseApp = firebase.initializeApp(firebaseConfig);
                 database = firebase.database();
-                storage = firebase.storage();
+                if (firebase.auth) {
+                    auth = firebase.auth(); // without it you can still read, just not sign in
+                }
                 useCloud = true;
                 console.log('Firebase initialized successfully');
                 return true;
@@ -50,16 +52,13 @@
     const MEAL_PLANS_KEY = 'ivys_meal_plans';
     const AUTH_KEY = 'ivys_auth';
     const SUGGESTED_FOLDER_NAME = 'Suggested Recipes';
-    const IVY_PASSWORD = 'Ilikeivysrecipes1!';
-
-    // Cloud sync state
-    let cloudRecipes = null;
-    let cloudFolders = null;
-    let cloudMealPlans = null;
-    let lastSyncTime = 0;
 
     // User state
+    //
+    // isIvy only decides which buttons to show. What someone may actually change is decided
+    // by the database rules (see FIREBASE_SETUP.md), based on the account they're signed in to.
     let isIvy = false;
+    let signedIn = false;
 
     function checkAuth() {
         const authData = localStorage.getItem(AUTH_KEY);
@@ -80,205 +79,310 @@
         localStorage.setItem(AUTH_KEY, JSON.stringify({ isIvy: isIvyUser, timestamp: Date.now() }));
     }
 
-    function getIsIvy() {
-        return isIvy;
+    // ---- Saving and cloud sync ----
+    //
+    // Every change is saved on this device first, then sent to the cloud item by item.
+    // Only the items that changed are sent, and nothing is sent until the cloud copy has
+    // been read, so a failed or slow load can never overwrite the shared collection.
+    // Changes that haven't reached the cloud yet are kept in localStorage and retried.
+
+    const PENDING_PREFIX = 'ivys_pending:';
+    const CLOUD_WAIT_MS = 8000;
+
+    function createCollection(name, storageKey, normalize = (item) => item) {
+        return {
+            name,
+            storageKey,
+            normalize,
+            items: null,     // current list, read from localStorage on first use
+            known: {},       // id -> fingerprint of each item as last saved or received
+            pending: {},     // id -> item still to be sent, or null if it was deleted
+            loaded: false    // true once the cloud copy has been read
+        };
+    }
+
+    const collections = {
+        recipes: createCollection('recipes', STORAGE_KEY, normalizeRecipe),
+        folders: createCollection('folders', FOLDERS_KEY),
+        mealPlans: createCollection('mealPlans', MEAL_PLANS_KEY, normalizeMealPlan)
+    };
+
+    // Visitors can send suggestions, so don't rely on every field having the right type
+    function normalizeRecipe(recipe) {
+        const result = { ...recipe };
+        ['title', 'image', 'servings', 'prepTime', 'cookTime', 'ingredients', 'instructions',
+            'notes', 'source', 'url', 'suggestedBy'].forEach(field => {
+            const value = result[field];
+            if (typeof value === 'number') result[field] = String(value);
+            else if (value && typeof value !== 'string') result[field] = '';
+        });
+        // The database refuses recipes without these
+        if (!result.title) result.title = 'Untitled Recipe';
+        if (!result.createdAt) result.createdAt = result.updatedAt || '2000-01-01T00:00:00.000Z';
+        ['tags', 'folders', 'photos'].forEach(field => {
+            if (result[field] && !Array.isArray(result[field])) result[field] = [];
+        });
+        ['tags', 'folders'].forEach(field => {
+            if (result[field]) result[field] = result[field].filter(value => typeof value === 'string');
+        });
+        if (result.photos) result.photos = result.photos.filter(Boolean);
+        return result;
+    }
+
+    let cloudConnected = false;
+    let uploadsInProgress = 0;
+
+    // Resolves once recipes and folders have arrived, or once we give up waiting for them
+    let cloudSettled = false;
+    let settleCloud;
+    const cloudReady = new Promise(resolve => {
+        settleCloud = () => {
+            cloudSettled = true;
+            resolve();
+        };
+    });
+
+    // Firebase drops empty values and reorders fields, so ignore both when comparing
+    function canonical(value) {
+        if (value === null || value === undefined) return undefined;
+        if (typeof value !== 'object') return value;
+        if (Array.isArray(value)) {
+            return value.length ? value.map(canonical) : undefined;
+        }
+        const result = {};
+        Object.keys(value).sort().forEach(key => {
+            const child = canonical(value[key]);
+            if (child !== undefined) result[key] = child;
+        });
+        return Object.keys(result).length ? result : undefined;
+    }
+
+    function fingerprints(items) {
+        return Object.fromEntries(items.map(item => [item.id, JSON.stringify(canonical(item))]));
+    }
+
+    function getItems(collection) {
+        if (collection.items === null) {
+            collection.items = [];
+            try {
+                const saved = JSON.parse(localStorage.getItem(collection.storageKey) || '[]');
+                collection.items = saved.filter(Boolean).map(collection.normalize);
+            } catch (e) {
+                console.error(`Error reading ${collection.name}:`, e);
+            }
+            collection.known = fingerprints(collection.items);
+
+            const prefix = `${PENDING_PREFIX}${collection.name}:`;
+            Object.keys(localStorage).filter(key => key.startsWith(prefix)).forEach(key => {
+                try {
+                    const item = JSON.parse(localStorage.getItem(key));
+                    collection.pending[key.slice(prefix.length)] = item && collection.normalize(item);
+                } catch (e) {
+                    console.error('Skipping unreadable pending change:', key, e);
+                }
+            });
+        }
+        return collection.items;
+    }
+
+    function setPending(collection, id, item) {
+        collection.pending[id] = item === null ? null : JSON.parse(JSON.stringify(item));
+        try {
+            localStorage.setItem(`${PENDING_PREFIX}${collection.name}:${id}`, JSON.stringify(item));
+        } catch (e) {
+            console.warn('Storage full - change is only queued until this page closes');
+        }
+    }
+
+    function clearPending(collection, id) {
+        delete collection.pending[id];
+        localStorage.removeItem(`${PENDING_PREFIX}${collection.name}:${id}`);
+    }
+
+    function cacheItems(collection) {
+        try {
+            localStorage.setItem(collection.storageKey, JSON.stringify(collection.items));
+            return true;
+        } catch (e) {
+            console.warn(`Could not store ${collection.name} on this device:`, e);
+            return false;
+        }
+    }
+
+    // Save a list on this device and queue whatever changed for the cloud.
+    // Returns false if it could neither be stored here nor be sent.
+    function storeItems(collection, items) {
+        getItems(collection); // make sure we know what we're comparing against
+        const latest = fingerprints(items);
+        items.forEach(item => {
+            if (collection.known[item.id] !== latest[item.id]) setPending(collection, item.id, item);
+        });
+        Object.keys(collection.known).forEach(id => {
+            if (!(id in latest)) setPending(collection, id, null);
+        });
+
+        collection.items = [...items];
+        collection.known = latest;
+        return cacheItems(collection) || (collection.loaded && cloudConnected);
+    }
+
+    // Send queued changes. Resolves to true once the cloud has accepted them.
+    async function pushPending(collection) {
+        if (!useCloud || !collection.loaded) {
+            refreshCloudStatus();
+            return false;
+        }
+
+        const batch = { ...collection.pending };
+        const ids = Object.keys(batch);
+        if (ids.length === 0) return true;
+
+        const ref = database.ref(collection.name);
+        const send = async (changes) => {
+            await ref.update(changes);
+            Object.keys(changes).forEach(id => {
+                // Leave it queued if it was changed again in the meantime
+                if (collection.pending[id] === changes[id]) clearPending(collection, id);
+            });
+        };
+
+        uploadsInProgress++;
+        refreshCloudStatus();
+        const upload = send(batch)
+            .catch(error => {
+                if (ids.length === 1) throw error;
+                // One bad item makes the cloud refuse the whole batch, so try them one by one
+                return Promise.all(ids.map(id => send({ [id]: batch[id] })));
+            })
+            .then(() => true, error => {
+                console.error(`Error saving ${collection.name} to cloud:`, error);
+                if (/permission.denied/i.test(`${error.code} ${error.message}`)) {
+                    setTimeout(() => handleRefusedChange(collection), 0); // after the "saved on this device" message
+                }
+                return false;
+            })
+            .finally(() => {
+                uploadsInProgress--;
+                refreshCloudStatus();
+            });
+
+        // When offline, Firebase sends the change after reconnecting; don't wait for that
+        if (!cloudConnected) return false;
+        return Promise.race([
+            upload,
+            new Promise(resolve => setTimeout(() => resolve(false), CLOUD_WAIT_MS))
+        ]);
+    }
+
+    function handleRefusedChange(collection) {
+        if (!isIvy) return;
+        if (signedIn) {
+            showToast("This account isn't allowed to change recipes. Check the database rules.");
+        } else if (collection === collections.mealPlans) {
+            showToast('Not saved to the cloud. Sign in from the menu to sync your changes.');
+        } else {
+            showSignIn('Please sign in so your changes can be saved.');
+        }
+    }
+
+    function receiveFromCloud(collection, data) {
+        const before = getItems(collection);
+        const firstLoad = !collection.loaded;
+        const cloudItems = Object.entries(data || {})
+            .filter(([, item]) => item)
+            .map(([key, item]) => ({ ...item, id: key }));
+
+        // An empty cloud while this device has recipes means the cloud copy was lost or
+        // never filled: restore it rather than wiping this device too
+        if (firstLoad && isIvy && collection === collections.recipes && cloudItems.length === 0) {
+            before.filter(item => !(item.id in collection.pending))
+                .forEach(item => setPending(collection, item.id, item));
+        }
+
+        // Changes that haven't been sent yet win over what the cloud has
+        const merged = new Map(cloudItems.map(item => [item.id, item]));
+        Object.entries(collection.pending).forEach(([id, item]) => {
+            if (item === null) merged.delete(id);
+            else merged.set(id, item);
+        });
+
+        const previous = collection.known;
+        collection.items = Array.from(merged.values()).map(collection.normalize);
+        collection.known = fingerprints(collection.items);
+        collection.loaded = true;
+        cacheItems(collection);
+
+        const ids = Object.keys(collection.known);
+        const changed = ids.length !== Object.keys(previous).length ||
+                        ids.some(id => collection.known[id] !== previous[id]);
+
+        if (firstLoad) pushPending(collection);
+        if (collections.recipes.loaded && collections.folders.loaded) settleCloud();
+        refreshCloudStatus();
+        if (changed || firstLoad) renderAll();
+    }
+
+    function startCloudSync() {
+        database.ref('.info/connected').on('value', (snapshot) => {
+            cloudConnected = snapshot.val() === true;
+            refreshCloudStatus();
+        });
+
+        Object.values(collections).forEach(collection => {
+            database.ref(collection.name).on('value',
+                (snapshot) => receiveFromCloud(collection, snapshot.val()),
+                (error) => {
+                    console.error(`Error loading ${collection.name} from cloud:`, error);
+                    collection.loaded = false;
+                    if (collection !== collections.mealPlans) giveUpWaiting();
+                });
+        });
+
+        setTimeout(giveUpWaiting, CLOUD_WAIT_MS);
+    }
+
+    function giveUpWaiting() {
+        if (cloudSettled) return;
+        settleCloud();
+        refreshCloudStatus();
+        renderAll();
+        showToast("Can't reach the cloud. Showing what's saved on this device.");
+    }
+
+    // Used by the sync buttons
+    async function syncLocalToCloud() {
+        const results = await Promise.all(Object.values(collections).map(pushPending));
+        showToast(results.every(Boolean)
+            ? 'Everything is synced!'
+            : "Can't reach the cloud. Changes are saved on this device for now.");
+    }
+
+    function renderAll() {
+        [renderRecipes, renderTagsFilter, renderFolders, renderMealPlans, renderShoppingList].forEach(render => {
+            try {
+                render();
+            } catch (e) {
+                console.error(`${render.name} error:`, e);
+            }
+        });
     }
 
     function getRecipes() {
-        try {
-            // Use cloud data if available, otherwise fall back to local
-            if (cloudRecipes !== null) {
-                return cloudRecipes;
-            }
-            const data = localStorage.getItem(STORAGE_KEY);
-            let recipes = data ? JSON.parse(data) : [];
-            return recipes;
-        } catch (e) {
-            console.error('Error reading recipes:', e);
-            return [];
-        }
-    }
-
-    // Load recipes from Firebase
-    async function loadFromCloud() {
-        if (!useCloud || !database) return false;
-
-        try {
-            const recipesRef = database.ref('recipes');
-            const foldersRef = database.ref('folders');
-
-            const [recipesSnapshot, foldersSnapshot] = await Promise.all([
-                recipesRef.once('value'),
-                foldersRef.once('value')
-            ]);
-
-            const recipesData = recipesSnapshot.val();
-            const foldersData = foldersSnapshot.val();
-
-            cloudRecipes = recipesData ? Object.values(recipesData) : [];
-            cloudFolders = foldersData ? Object.values(foldersData) : [];
-
-            // Also save to local storage as cache
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudRecipes));
-            localStorage.setItem(FOLDERS_KEY, JSON.stringify(cloudFolders));
-
-            // Load meal plans separately (may fail due to permissions)
-            try {
-                const mealPlansSnapshot = await database.ref('mealPlans').once('value');
-                const mealPlansData = mealPlansSnapshot.val();
-                cloudMealPlans = mealPlansData ? Object.values(mealPlansData).map(normalizeMealPlan) : [];
-                localStorage.setItem(MEAL_PLANS_KEY, JSON.stringify(cloudMealPlans));
-            } catch (mpError) {
-                console.warn('Could not load meal plans from cloud:', mpError.message);
-                // Use local meal plans as fallback
-                const localMealPlans = localStorage.getItem(MEAL_PLANS_KEY);
-                cloudMealPlans = localMealPlans ? JSON.parse(localMealPlans) : [];
-            }
-
-            lastSyncTime = Date.now();
-            console.log('Loaded from cloud:', cloudRecipes.length, 'recipes,', cloudMealPlans.length, 'meal plans');
-            return true;
-        } catch (e) {
-            console.error('Error loading from cloud:', e);
-            // Initialize to empty arrays to prevent null errors
-            cloudRecipes = cloudRecipes || [];
-            cloudFolders = cloudFolders || [];
-            cloudMealPlans = cloudMealPlans || [];
-            return false;
-        }
-    }
-
-    // Save recipes to Firebase
-    async function saveToCloud(recipes) {
-        if (!useCloud || !database) return false;
-
-        try {
-            updateCloudSyncStatus('syncing');
-            const recipesRef = database.ref('recipes');
-            // Convert array to object with IDs as keys
-            const recipesObj = {};
-            recipes.forEach(r => {
-                recipesObj[r.id] = r;
-            });
-            await recipesRef.set(recipesObj);
-            cloudRecipes = recipes;
-            updateCloudSyncStatus('synced');
-            return true;
-        } catch (e) {
-            console.error('Error saving to cloud:', e);
-            updateCloudSyncStatus('offline');
-            return false;
-        }
-    }
-
-    // Save folders to Firebase
-    async function saveFoldersToCloud(folders) {
-        if (!useCloud || !database) return false;
-
-        try {
-            const foldersRef = database.ref('folders');
-            const foldersObj = {};
-            folders.forEach(f => {
-                foldersObj[f.id] = f;
-            });
-            await foldersRef.set(foldersObj);
-            cloudFolders = folders;
-            return true;
-        } catch (e) {
-            console.error('Error saving folders to cloud:', e);
-            return false;
-        }
-    }
-
-    // Force sync all local data to cloud
-    async function syncLocalToCloud() {
-        if (!useCloud || !database) {
-            console.warn('Cloud sync not available');
-            showToast('Cloud sync not available');
-            return false;
-        }
-
-        try {
-            console.log('Starting sync of local data to cloud...');
-            showToast('Syncing to cloud...');
-
-            // Get local data
-            const localRecipesData = localStorage.getItem(STORAGE_KEY);
-            const localFoldersData = localStorage.getItem(FOLDERS_KEY);
-            const localMealPlansData = localStorage.getItem(MEAL_PLANS_KEY);
-
-            const localRecipes = localRecipesData ? JSON.parse(localRecipesData) : [];
-            const localFolders = localFoldersData ? JSON.parse(localFoldersData) : [];
-            const localMealPlans = localMealPlansData ? JSON.parse(localMealPlansData) : [];
-
-            // Upload to cloud
-            const recipesSuccess = await saveToCloud(localRecipes);
-            const foldersSuccess = await saveFoldersToCloud(localFolders);
-
-            // Sync meal plans to cloud
-            let mealPlansSuccess = true;
-            if (localMealPlans.length > 0) {
-                try {
-                    const mealPlansObj = {};
-                    localMealPlans.forEach(mp => { mealPlansObj[mp.id] = mp; });
-                    await database.ref('mealPlans').set(mealPlansObj);
-                } catch (e) {
-                    console.error('Error syncing meal plans to cloud:', e);
-                    mealPlansSuccess = false;
-                }
-            }
-
-            if (recipesSuccess && foldersSuccess && mealPlansSuccess) {
-                console.log(`Successfully synced ${localRecipes.length} recipes, ${localFolders.length} folders, and ${localMealPlans.length} meal plans to cloud`);
-                showToast(`Synced to cloud!`);
-                return true;
-            } else {
-                throw new Error('Failed to sync some data');
-            }
-        } catch (e) {
-            console.error('Error syncing local data to cloud:', e);
-            showToast('Error syncing to cloud');
-            return false;
-        }
-    }
-
-    // Listen for real-time updates from Firebase
-    function setupCloudListeners() {
-        if (!useCloud || !database) return;
-
-        database.ref('recipes').on('value', (snapshot) => {
-            const data = snapshot.val();
-            cloudRecipes = data ? Object.values(data) : [];
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudRecipes));
-            // Update sync status
-            updateCloudSyncStatus('synced');
-            // Only re-render if not during our own save
-            if (Date.now() - lastSyncTime > 1000) {
-                renderRecipes();
-                renderTagsFilter();
-            }
-        });
-
-        database.ref('folders').on('value', (snapshot) => {
-            const data = snapshot.val();
-            cloudFolders = data ? Object.values(data) : [];
-            localStorage.setItem(FOLDERS_KEY, JSON.stringify(cloudFolders));
-            if (Date.now() - lastSyncTime > 1000) {
-                renderFolders();
-            }
-        });
-
-        database.ref('mealPlans').on('value', (snapshot) => {
-            const data = snapshot.val();
-            cloudMealPlans = data ? Object.values(data).map(normalizeMealPlan) : [];
-            localStorage.setItem(MEAL_PLANS_KEY, JSON.stringify(cloudMealPlans));
-            if (Date.now() - lastSyncTime > 1000) {
-                renderMealPlans();
-            }
-        });
+        return getItems(collections.recipes);
     }
 
     // Cloud sync status management
+    function refreshCloudStatus() {
+        const all = Object.values(collections);
+        if (!useCloud || !cloudConnected || !collections.recipes.loaded) {
+            updateCloudSyncStatus('offline');
+        } else if (uploadsInProgress > 0) {
+            updateCloudSyncStatus('syncing');
+        } else {
+            updateCloudSyncStatus(all.some(c => Object.keys(c.pending).length > 0) ? 'offline' : 'synced');
+        }
+    }
+
     function updateCloudSyncStatus(status) {
         if (!elements.btnCloudSync) return;
 
@@ -288,7 +392,7 @@
         const tooltips = {
             synced: 'Cloud sync active - recipes synced',
             syncing: 'Syncing recipes to cloud...',
-            offline: 'Cloud sync offline - using local storage'
+            offline: 'Not synced - changes are saved on this device for now'
         };
 
         elements.btnCloudSync.title = tooltips[status] || '';
@@ -298,20 +402,9 @@
     function initCloudSyncButton() {
         if (!elements.btnCloudSync) return;
 
-        if (useCloud) {
-            elements.btnCloudSync.hidden = false;
-            updateCloudSyncStatus('synced');
-
-            // Add click handler for manual sync
-            elements.btnCloudSync.addEventListener('click', async () => {
-                updateCloudSyncStatus('syncing');
-                await syncLocalToCloud();
-                updateCloudSyncStatus('synced');
-            });
-        } else {
-            elements.btnCloudSync.hidden = false;
-            updateCloudSyncStatus('offline');
-        }
+        elements.btnCloudSync.hidden = false;
+        refreshCloudStatus();
+        elements.btnCloudSync.addEventListener('click', syncLocalToCloud);
     }
 
     function cleanTags(tags) {
@@ -334,30 +427,12 @@
     }
 
     function getFolders() {
-        try {
-            // Use cloud data if available
-            if (cloudFolders !== null) {
-                return cloudFolders;
-            }
-            const data = localStorage.getItem(FOLDERS_KEY);
-            return data ? JSON.parse(data) : [];
-        } catch (e) {
-            console.error('Error reading folders:', e);
-            return [];
-        }
+        return getItems(collections.folders);
     }
 
     async function saveFolders(folders) {
-        try {
-            localStorage.setItem(FOLDERS_KEY, JSON.stringify(folders));
-            // Also save to cloud and wait for completion
-            const cloudSaveSuccess = await saveFoldersToCloud(folders);
-            if (!cloudSaveSuccess && useCloud) {
-                console.warn('Cloud save failed for folders, data only saved locally');
-            }
-        } catch (e) {
-            console.error('Error saving folders:', e);
-        }
+        storeItems(collections.folders, folders);
+        await pushPending(collections.folders);
     }
 
     function addFolder(name, isSystem = false) {
@@ -412,6 +487,8 @@
 
     // Firebase serializes empty arrays as null on round-trip.
     // This ensures every plan always has a valid days object with proper arrays.
+    const MEAL_PLAN_DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+
     function normalizeMealPlan(plan) {
         const d = plan.days || {};
         return {
@@ -429,35 +506,12 @@
     }
 
     function getMealPlans() {
-        try {
-            if (cloudMealPlans !== null) {
-                return cloudMealPlans;
-            }
-            const data = localStorage.getItem(MEAL_PLANS_KEY);
-            return data ? JSON.parse(data).map(normalizeMealPlan) : [];
-        } catch (e) {
-            console.error('Error reading meal plans:', e);
-            return [];
-        }
+        return getItems(collections.mealPlans);
     }
 
     async function saveMealPlans(mealPlans) {
-        try {
-            localStorage.setItem(MEAL_PLANS_KEY, JSON.stringify(mealPlans));
-            cloudMealPlans = [...mealPlans];
-            // Save to cloud if available
-            if (useCloud && database) {
-                try {
-                    const mealPlansObj = {};
-                    mealPlans.forEach(mp => { mealPlansObj[mp.id] = mp; });
-                    await database.ref('mealPlans').set(mealPlansObj);
-                } catch (e) {
-                    console.warn('Cloud save failed for meal plans');
-                }
-            }
-        } catch (e) {
-            console.error('Error saving meal plans:', e);
-        }
+        storeItems(collections.mealPlans, mealPlans);
+        await pushPending(collections.mealPlans);
     }
 
     async function addMealPlan(name) {
@@ -599,25 +653,15 @@
     }
 
     async function saveRecipes(recipes, successMessage = null) {
-        try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(recipes));
-            // Update local cache immediately so getRecipes returns correct data
-            // This ensures the UI reflects changes even if cloud sync is slow/fails
-            cloudRecipes = [...recipes];
-            // Also save to cloud and wait for completion
-            lastSyncTime = Date.now();
-            const cloudSaveSuccess = await saveToCloud(recipes);
-            if (cloudSaveSuccess && successMessage) {
-                showToast(successMessage + ' and synced to cloud!');
-            } else if (!cloudSaveSuccess && useCloud) {
-                console.warn('Cloud save failed, data only saved locally');
-                showToast(successMessage ? successMessage + ' (saved locally only)' : 'Warning: Changes saved locally only');
-            } else if (successMessage) {
-                showToast(successMessage);
-            }
-        } catch (e) {
-            console.error('Error saving recipes:', e);
-            showToast('Error saving recipes');
+        if (!storeItems(collections.recipes, recipes)) {
+            showToast('Storage full! Try removing some recipes or using smaller images.');
+            return;
+        }
+        const synced = await pushPending(collections.recipes);
+        if (synced) {
+            if (successMessage) showToast(successMessage + ' and synced to cloud!');
+        } else {
+            showToast((successMessage || 'Saved') + ' (on this device for now)');
         }
     }
 
@@ -630,49 +674,22 @@
     // ============================================
 
     function addRecipe(recipe, showSyncToast = true) {
-        try {
-            const recipes = getRecipes();
-            recipe.id = generateId();
-            recipe.createdAt = new Date().toISOString();
-            recipe.updatedAt = recipe.createdAt;
-            recipes.unshift(recipe);
+        recipe.id = generateId();
+        recipe.createdAt = new Date().toISOString();
+        recipe.updatedAt = recipe.createdAt;
 
-            // Try to save - this may fail if localStorage is full
-            const saveResult = saveRecipesWithCheck(recipes, showSyncToast);
-            if (!saveResult) {
-                return null;
-            }
-            return recipe;
-        } catch (e) {
-            console.error('Error adding recipe:', e);
+        const existing = getRecipes();
+        if (!storeItems(collections.recipes, [recipe, ...existing])) {
+            storeItems(collections.recipes, existing);
             return null;
         }
-    }
 
-    function saveRecipesWithCheck(recipes, showSyncToast = false) {
-        try {
-            const data = JSON.stringify(recipes);
-            localStorage.setItem(STORAGE_KEY, data);
-            // Also sync to cloud after successful local save
-            lastSyncTime = Date.now();
-            saveToCloud(recipes).then(success => {
-                if (success && showSyncToast) {
-                    showToast('Recipe added and synced to cloud!');
-                } else if (!success && useCloud) {
-                    console.warn('Cloud sync failed after adding recipe');
-                    if (showSyncToast) {
-                        showToast('Recipe added locally (cloud sync failed)');
-                    }
-                }
-            });
-            return true;
-        } catch (e) {
-            console.error('Error saving recipes:', e);
-            if (e.name === 'QuotaExceededError' || e.code === 22) {
-                showToast('Storage full! Try removing some recipes or using smaller images.');
+        pushPending(collections.recipes).then(synced => {
+            if (showSyncToast) {
+                showToast(synced ? 'Recipe added and synced to cloud!' : 'Recipe added (on this device for now)');
             }
-            return false;
-        }
+        });
+        return recipe;
     }
 
     function updateRecipe(id, updates) {
@@ -686,32 +703,10 @@
         return null;
     }
 
-    async function deleteRecipeById(id) {
-        const recipes = getRecipes();
-        const recipe = recipes.find(r => r.id === id);
-
-        // Delete photos from Firebase Storage if available
-        if (recipe && useCloud && storage) {
-            // Delete cover image
-            if (recipe.image && !recipe.image.startsWith('data:')) {
-                await deletePhotoFromStorage(recipe.image);
-            }
-
-            // Delete recipe photos
-            if (recipe.photos && Array.isArray(recipe.photos)) {
-                for (const photo of recipe.photos) {
-                    if (photo.dataUrl && !photo.dataUrl.startsWith('data:')) {
-                        await deletePhotoFromStorage(photo.dataUrl);
-                    }
-                    if (photo.storageUrl && !photo.storageUrl.startsWith('data:')) {
-                        await deletePhotoFromStorage(photo.storageUrl);
-                    }
-                }
-            }
-        }
-
-        const filtered = recipes.filter(r => r.id !== id);
-        await saveRecipes(filtered, 'Recipe deleted');
+    // The recipe is gone from getRecipes() as soon as this is called; the returned
+    // promise resolves once the cloud save has finished.
+    function deleteRecipeById(id) {
+        return saveRecipes(getRecipes().filter(r => r.id !== id), 'Recipe deleted');
     }
 
     function getRecipeById(id) {
@@ -1331,6 +1326,10 @@
         viewIngredientsSection: document.getElementById('view-ingredients-section'),
         viewInstructionsSection: document.getElementById('view-instructions-section'),
         // Lightbox
+        // Cooking mode
+        cookingMode: document.getElementById('cooking-mode'),
+        cookingIngredients: document.getElementById('cooking-ingredients'),
+        cookingSteps: document.getElementById('cooking-steps'),
         photoLightbox: document.getElementById('photo-lightbox'),
         lightboxImage: document.getElementById('lightbox-image'),
         lightboxPrev: document.getElementById('lightbox-prev'),
@@ -1387,12 +1386,11 @@
         // Meal Plan Header Actions
         mealPlanActions: document.getElementById('meal-plan-actions'),
         btnRenameMealPlan: document.getElementById('btn-rename-meal-plan'),
-        btnCopyIngredients: document.getElementById('btn-copy-ingredients'),
-        // Ingredients Modal
-        modalIngredients: document.getElementById('modal-ingredients'),
-        ingredientsModalTitle: document.getElementById('ingredients-modal-title'),
-        ingredientsListTextarea: document.getElementById('ingredients-list-textarea'),
-        btnCopyIngredientsModal: document.getElementById('btn-copy-ingredients-modal'),
+        btnShoppingList: document.getElementById('btn-shopping-list'),
+        // Shopping list
+        modalShopping: document.getElementById('modal-shopping'),
+        shoppingItems: document.getElementById('shopping-items'),
+        shoppingAddInput: document.getElementById('shopping-add-input'),
         // Recipe Picker Modal
         modalRecipePicker: document.getElementById('modal-recipe-picker'),
         recipePickerTitle: document.getElementById('recipe-picker-title'),
@@ -1661,7 +1659,11 @@
         elements.recipeGrid.classList.toggle('bulk-select-mode', bulkSelectMode);
 
         if (recipes.length === 0) {
-            elements.emptyState.hidden = false;
+            if (useCloud && !cloudSettled) {
+                elements.recipeGrid.innerHTML = '<div class="loading-indicator">Loading recipes...</div>';
+            } else {
+                elements.emptyState.hidden = false;
+            }
             return;
         }
 
@@ -1757,11 +1759,13 @@
         const overlayButtons = `
             ${checkboxHtml}
             <div class="card-overlay-buttons">
+                ${canEdit ? `
                 <button class="card-btn card-btn-favorite ${isFavorite}" data-action="favorite" title="Favorite">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="${recipe.favorite ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2">
                         <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
                     </svg>
                 </button>
+                ` : ''}
                 ${canEdit ? `
                 <div class="card-menu-container">
                     <button class="card-btn card-btn-menu" data-action="toggle-menu" title="More options">
@@ -1891,7 +1895,7 @@
         } else if (action === 'delete') {
             closeAllCardMenus();
             if (confirm('Are you sure you want to delete this recipe?')) {
-                await deleteRecipeById(recipeId);
+                deleteRecipeById(recipeId);
                 renderRecipes();
                 renderTagsFilter();
                 renderFolders();
@@ -2048,6 +2052,7 @@
     }
 
     function toggleFavorite(id) {
+        if (!isIvy) return;
         const recipes = getRecipes();
         const recipe = recipes.find(r => r.id === id);
         if (recipe) {
@@ -2307,7 +2312,7 @@
             isCookbookMode = true;
             elements.recipePhotosSection.hidden = false;
             elements.recipePhotosPreview.innerHTML = photos.map(p =>
-                `<img src="${p}" alt="Recipe photo">`
+                `<img src="${escapeHtml(getPhotoUrl(p))}" alt="Recipe photo">`
             ).join('');
             elements.ingredientsOptional.hidden = false;
             elements.instructionsOptional.hidden = false;
@@ -2379,7 +2384,7 @@
             // Photos may be objects with dataUrl property or plain URLs (for backward compatibility)
             elements.viewPhotosGallery.innerHTML = photos.map((p, i) => {
                 const photoUrl = typeof p === 'object' ? (p.dataUrl || p.storageUrl) : p;
-                return `<div class="view-photo-item" data-index="${i}"><img src="${photoUrl}" alt="Recipe photo ${i + 1}"></div>`;
+                return `<div class="view-photo-item" data-index="${i}"><img src="${escapeHtml(photoUrl)}" alt="Recipe photo ${i + 1}"></div>`;
             }).join('');
         } else {
             elements.viewPhotosSection.hidden = true;
@@ -2414,6 +2419,8 @@
             elements.viewInstructionsSection.hidden = true;
         }
 
+        document.getElementById('btn-start-cooking').hidden = !canCook(recipe);
+
         const notesSection = document.getElementById('view-notes-section');
         if (recipe.notes) {
             document.getElementById('view-notes').textContent = recipe.notes;
@@ -2425,7 +2432,7 @@
         const sourceSection = document.getElementById('view-source-section');
         // Use url field, or fallback to source if it's a URL (backward compatibility)
         const recipeUrl = recipe.url || (recipe.source && recipe.source.startsWith('http') ? recipe.source : '');
-        if (recipeUrl) {
+        if (/^https?:\/\//i.test(recipeUrl)) {
             document.getElementById('view-source').href = recipeUrl;
             sourceSection.hidden = false;
         } else {
@@ -2463,6 +2470,239 @@
         if (focusable.length) {
             focusable[0].focus();
         }
+    }
+
+    // ============================================
+    // Cooking Mode
+    // ============================================
+
+    const COOKING_PROGRESS_KEY = 'ivys_cooking_progress';
+    const COOKING_SIZE_KEY = 'ivys_cooking_text_size';
+    const COOKING_NOW_KEY = 'ivys_cooking_now'; // sessionStorage: reopens cooking mode after a reload
+    const COOKING_PROGRESS_MAX_AGE = 12 * 60 * 60 * 1000; // after this, start fresh
+
+    let cookingRecipeId = null;
+    let cookingWakeLock = null;
+
+    // One entry per line; short lines ending in ":" are sub-headings
+    function toCookingLines(text) {
+        return (text || '').split(/\r?\n/)
+            .map(line => line.trim())
+            .filter(Boolean)
+            .map(line => ({ text: line, isHeading: line.length < 60 && line.endsWith(':') }));
+    }
+
+    function toCookingSteps(instructions) {
+        let text = (instructions || '').trim();
+        // Some sites give all the steps as one block of text
+        if (!text.includes('\n')) {
+            text = text.replace(/\s+(?=\d{1,2}[.)]\s+[A-Z])/g, '\n');
+            if (!text.includes('\n') && text.length > 200) {
+                text = text.replace(/([.!?])\s+(?=[A-Z])/g, '$1\n');
+            }
+        }
+        return toCookingLines(text)
+            .map(line => ({
+                text: line.text.replace(/^(?:step\s+)?\d+\s*[.):]\s*/i, '').replace(/:+$/, ':'),
+                isHeading: line.isHeading
+            }))
+            .filter(line => line.text && !/^(?:step\s+)?\d+$/i.test(line.text));
+    }
+
+    function readCookingProgress() {
+        try {
+            const all = JSON.parse(localStorage.getItem(COOKING_PROGRESS_KEY) || '{}');
+            return Object.fromEntries(Object.entries(all)
+                .filter(([, progress]) => Date.now() - progress.savedAt < COOKING_PROGRESS_MAX_AGE));
+        } catch {
+            return {};
+        }
+    }
+
+    function saveCookingProgress() {
+        const done = Array.from(elements.cookingMode.querySelectorAll('input:checked')).map(input => input.value);
+        const all = readCookingProgress();
+        if (done.length > 0) {
+            all[cookingRecipeId] = { savedAt: Date.now(), done };
+        } else {
+            delete all[cookingRecipeId];
+        }
+        try {
+            localStorage.setItem(COOKING_PROGRESS_KEY, JSON.stringify(all));
+        } catch (e) {
+            console.warn('Could not save cooking progress:', e);
+        }
+    }
+
+    function renderCookingList(container, kind, lines, done) {
+        let number = 0;
+        container.innerHTML = lines.map(line => {
+            if (line.isHeading) {
+                number = 0;
+                return `<h4>${escapeHtml(line.text.replace(/:$/, ''))}</h4>`;
+            }
+            number++;
+            return `
+                <label class="cooking-item">
+                    <input type="checkbox">
+                    <span>${kind === 'step' ? `<b>${number}.</b> ` : ''}${escapeHtml(line.text)}</span>
+                </label>`;
+        }).join('');
+
+        // The text is part of the value so ticks don't move to other lines if the recipe is edited
+        const items = lines.filter(line => !line.isHeading);
+        container.querySelectorAll('input').forEach((input, i) => {
+            input.value = `${kind}:${i}:${items[i].text}`;
+            input.checked = done.includes(input.value);
+        });
+    }
+
+    function updateCookingProgress() {
+        const counts = (container) => {
+            const inputs = Array.from(container.querySelectorAll('input'));
+            return inputs.length ? `${inputs.filter(input => input.checked).length}/${inputs.length}` : '';
+        };
+        document.getElementById('cooking-ingredients-count').textContent = counts(elements.cookingIngredients);
+        document.getElementById('cooking-steps-count').textContent = counts(elements.cookingSteps);
+
+        elements.cookingSteps.querySelectorAll('.current').forEach(item => item.classList.remove('current'));
+        const next = elements.cookingSteps.querySelector('input:not(:checked)');
+        if (next) next.closest('.cooking-item').classList.add('current');
+        return next;
+    }
+
+    function setCookingTextSize(size) {
+        const level = Math.min(3, Math.max(0, size));
+        elements.cookingMode.dataset.textSize = level;
+        document.getElementById('cooking-text-smaller').disabled = level === 0;
+        document.getElementById('cooking-text-larger').disabled = level === 3;
+        try {
+            localStorage.setItem(COOKING_SIZE_KEY, String(level));
+        } catch { /* the size just won't be remembered */ }
+    }
+
+    // On small screens only one of the two lists is shown at a time
+    function showCookingTab(tab) {
+        elements.cookingMode.dataset.tab = tab;
+        elements.cookingMode.querySelectorAll('[data-cooking-tab]').forEach(btn => {
+            btn.setAttribute('aria-pressed', String(btn.dataset.cookingTab === tab));
+        });
+    }
+
+    async function keepScreenOn() {
+        const status = document.getElementById('cooking-screen-status');
+        if (cookingWakeLock && !cookingWakeLock.released) return;
+        try {
+            const lock = await navigator.wakeLock.request('screen');
+            // Closed while waiting, or an overlapping request got there first
+            if (!elements.cookingMode.open || (cookingWakeLock && !cookingWakeLock.released)) {
+                lock.release();
+                return;
+            }
+            cookingWakeLock = lock;
+            status.textContent = 'Your screen will stay on';
+        } catch {
+            status.textContent = "This device won't let the app keep the screen on";
+        }
+    }
+
+    function canCook(recipe) {
+        return Boolean(recipe.ingredients || recipe.instructions || (recipe.photos || []).length);
+    }
+
+    function openCookingMode(recipe) {
+        cookingRecipeId = recipe.id;
+        try {
+            sessionStorage.setItem(COOKING_NOW_KEY, recipe.id);
+        } catch { /* it just won't reopen after a reload */ }
+
+        const ingredients = toCookingLines(recipe.ingredients);
+        const steps = toCookingSteps(recipe.instructions);
+        const progress = readCookingProgress()[recipe.id];
+        const done = progress ? progress.done : [];
+
+        document.getElementById('cooking-title').textContent = recipe.title;
+        document.getElementById('cooking-servings').textContent = recipe.servings ? `Serves ${recipe.servings}` : '';
+        renderCookingList(elements.cookingIngredients, 'ingredient', ingredients, done);
+        renderCookingList(elements.cookingSteps, 'step', steps, done);
+
+        // Cookbook recipes may only have photos of the page
+        const photos = ingredients.length && steps.length ? [] : (recipe.photos || []);
+        document.getElementById('cooking-photos').innerHTML = photos.map(photo =>
+            `<img src="${escapeHtml(getPhotoUrl(photo))}" alt="Photo of the recipe">`).join('');
+
+        document.getElementById('cooking-notes').hidden = !recipe.notes;
+        document.getElementById('cooking-notes-text').textContent = recipe.notes || '';
+
+        elements.cookingMode.classList.toggle('no-ingredients', ingredients.length === 0);
+        elements.cookingMode.classList.toggle('no-steps', steps.length === 0 && photos.length === 0 && !recipe.notes);
+        showCookingTab(ingredients.length === 0 || done.some(value => value.startsWith('step:')) ? 'steps' : 'ingredients');
+        setCookingTextSize(parseInt(localStorage.getItem(COOKING_SIZE_KEY) || '1', 10) || 0);
+
+        if (!elements.cookingMode.open) elements.cookingMode.showModal();
+        elements.cookingMode.querySelectorAll('.cooking-column').forEach(column => { column.scrollTop = 0; });
+        const next = updateCookingProgress();
+        if (next && done.length > 0) next.closest('.cooking-item').scrollIntoView({ block: 'center' });
+        keepScreenOn();
+    }
+
+    // Reopen cooking mode if the page reloaded (e.g. for an update) in the middle of cooking
+    function resumeCookingMode() {
+        let recipeId = null;
+        try {
+            recipeId = sessionStorage.getItem(COOKING_NOW_KEY);
+        } catch { /* nothing to resume */ }
+        if (!recipeId) return;
+
+        const ready = getRecipeById(recipeId) ? Promise.resolve() : cloudReady;
+        ready.then(() => {
+            const recipe = getRecipeById(recipeId);
+            if (!recipe) {
+                sessionStorage.removeItem(COOKING_NOW_KEY);
+                return;
+            }
+            if (!new URLSearchParams(window.location.search).has('recipe')) openViewModal(recipeId);
+            openCookingMode(recipe);
+        });
+    }
+
+    function setupCookingMode() {
+        const dialog = elements.cookingMode;
+
+        document.getElementById('btn-start-cooking').addEventListener('click', () => {
+            if (currentViewingRecipe) openCookingMode(currentViewingRecipe);
+        });
+        document.getElementById('cooking-close').addEventListener('click', () => dialog.close());
+        dialog.addEventListener('close', () => {
+            sessionStorage.removeItem(COOKING_NOW_KEY);
+            if (cookingWakeLock) cookingWakeLock.release();
+            cookingWakeLock = null;
+        });
+
+        dialog.addEventListener('change', (e) => {
+            saveCookingProgress();
+            const next = updateCookingProgress();
+            if (next && e.target.checked && elements.cookingSteps.contains(e.target)) {
+                next.closest('.cooking-item').scrollIntoView({ block: 'center', behavior: 'smooth' });
+            }
+        });
+        document.getElementById('cooking-reset').addEventListener('click', () => {
+            dialog.querySelectorAll('input:checked').forEach(input => { input.checked = false; });
+            saveCookingProgress();
+            updateCookingProgress();
+        });
+
+        const changeSize = (by) => setCookingTextSize(parseInt(dialog.dataset.textSize, 10) + by);
+        document.getElementById('cooking-text-smaller').addEventListener('click', () => changeSize(-1));
+        document.getElementById('cooking-text-larger').addEventListener('click', () => changeSize(1));
+        dialog.querySelectorAll('[data-cooking-tab]').forEach(btn => {
+            btn.addEventListener('click', () => showCookingTab(btn.dataset.cookingTab));
+        });
+
+        // The browser turns the screen lock off when the app is in the background
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && dialog.open) keepScreenOn();
+        });
     }
 
     function closeModal(modal) {
@@ -2523,6 +2763,7 @@
             recipe.isSuggestion = true;
 
             // Add to suggested recipes folder
+            await cloudReady; // so we don't create a second folder before the first has loaded
             const suggestedFolder = getOrCreateSuggestedFolder();
             recipe.folders = [suggestedFolder.id];
         } else if (isIvy) {
@@ -2987,12 +3228,11 @@
                     recipe.id = generateId();
                     recipe.createdAt = new Date().toISOString();
                     recipe.updatedAt = recipe.createdAt;
-                    existing.unshift(recipe);
                     existingTitles.add(recipe.title.toLowerCase());
                     successCount++;
                     successEl.textContent = `${successCount} added`;
                     statusEl.textContent = `Added: ${recipe.title.substring(0, 30)}${recipe.title.length > 30 ? '...' : ''}`;
-                    saveRecipes(existing);
+                    saveRecipes([recipe, ...getRecipes()]);
                 } else if (recipe.title) {
                     skippedCount++;
                     statusEl.textContent = `Skipped duplicate: ${recipe.title.substring(0, 25)}...`;
@@ -3071,9 +3311,14 @@
 
     function escapeHtml(text) {
         if (!text) return '';
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        // Quotes matter too: this is also used inside HTML attributes
+        const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+        return String(text).replace(/[&<>"']/g, char => entities[char]);
+    }
+
+    // A background-image value that is safe to put inside a style="..." attribute
+    function cssImage(url) {
+        return escapeHtml(`url(${JSON.stringify(String(url))})`);
     }
 
     function capitalizeTag(tag) {
@@ -3099,11 +3344,14 @@
         }).join(' ');
     }
 
+    let toastTimer = null;
+
     function showToast(message) {
         elements.toastMessage.textContent = message;
         elements.toast.hidden = false;
 
-        setTimeout(() => {
+        clearTimeout(toastTimer); // so an earlier message can't hide this one early
+        toastTimer = setTimeout(() => {
             elements.toast.hidden = true;
         }, 3000);
     }
@@ -3212,9 +3460,9 @@
 
         // Open specific recipe in full-page mode
         if (recipeId) {
-            setTimeout(() => {
-                openRecipeFullPage(recipeId);
-            }, 100);
+            // A shared link may point to a recipe this device hasn't downloaded yet
+            const ready = getRecipeById(recipeId) ? Promise.resolve() : cloudReady;
+            ready.then(() => setTimeout(() => openRecipeFullPage(recipeId), 100));
             return;
         }
 
@@ -3424,9 +3672,9 @@
      * @param {string} photoUrl - Firebase Storage URL or data URL
      * @returns {string} - URL for display
      */
-    function getPhotoUrl(photoUrl) {
-        // Both data URLs and Firebase Storage URLs can be used directly
-        return photoUrl;
+    // Older recipes store photos as objects, newer ones as plain URLs
+    function getPhotoUrl(photo) {
+        return photo && typeof photo === 'object' ? (photo.dataUrl || photo.storageUrl || '') : photo;
     }
 
     function processCookbookPhoto() {
@@ -3859,63 +4107,303 @@
         return true;
     }
 
-    function showIngredientsModal(planId) {
-        const mealPlans = getMealPlans();
-        const plan = mealPlans.find(p => p.id === planId);
-        if (!plan) return;
+    // ============================================
+    // Shopping List
+    // ============================================
 
-        const recipes = getRecipes();
-        const allIngredients = [];
-        const dayOrder = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
-        const dayNames = { monday: 'Monday', tuesday: 'Tuesday', wednesday: 'Wednesday', thursday: 'Thursday', friday: 'Friday', saturday: 'Saturday', sunday: 'Sunday' };
+    const FRACTIONS = {
+        '¼': '1/4', '½': '1/2', '¾': '3/4', '⅓': '1/3', '⅔': '2/3', '⅛': '1/8', '⅜': '3/8',
+        '⅝': '5/8', '⅞': '7/8', '⅙': '1/6', '⅚': '5/6', '⅕': '1/5', '⅖': '2/5', '⅗': '3/5', '⅘': '4/5'
+    };
 
-        dayOrder.forEach(day => {
-            const dayRecipes = plan.days[day] || [];
-            if (dayRecipes.length > 0) {
-                allIngredients.push(`=== ${dayNames[day]} ===`);
-                dayRecipes.forEach(recipeId => {
-                    const recipe = recipes.find(r => r.id === recipeId);
-                    if (recipe) {
-                        allIngredients.push(`\n${recipe.title}:`);
-                        if (recipe.ingredients) {
-                            allIngredients.push(recipe.ingredients);
-                        }
-                    }
-                });
-                allIngredients.push(''); // Empty line between days
+    // name: how it's shown; to/factor: converted to a smaller unit so amounts can be added up
+    const UNITS = [
+        { match: /^(?:teaspoons?|tsps?)$/i, name: 'tsp' },
+        { match: /^(?:tablespoons?|tbsps?|tbs)$/i, name: 'tbsp' },
+        { match: /^cups?$/i, name: 'cup', plural: 'cups' },
+        { match: /^(?:grams?|gr?|gms?)$/i, name: 'g' },
+        { match: /^(?:kilograms?|kgs?|kilos?)$/i, name: 'g', factor: 1000 },
+        { match: /^(?:millilit(?:er|re)s?|mls?)$/i, name: 'ml' },
+        { match: /^(?:lit(?:er|re)s?|l)$/i, name: 'ml', factor: 1000 },
+        { match: /^(?:ounces?|ozs?)$/i, name: 'oz' },
+        { match: /^(?:pounds?|lbs?)$/i, name: 'lb' },
+        { match: /^cloves?$/i, name: 'clove', plural: 'cloves' },
+        { match: /^pinch(?:es)?$/i, name: 'pinch', plural: 'pinches' },
+        { match: /^bunch(?:es)?$/i, name: 'bunch', plural: 'bunches' },
+        { match: /^sprigs?$/i, name: 'sprig', plural: 'sprigs' },
+        { match: /^sticks?$/i, name: 'stick', plural: 'sticks' },
+        { match: /^slices?$/i, name: 'slice', plural: 'slices' },
+        // Containers: "1 can tomatoes" must never be added to "2 tomatoes"
+        { match: /^(?:cans?|tins?)$/i, name: 'can', plural: 'cans', container: true },
+        { match: /^jars?$/i, name: 'jar', plural: 'jars', container: true },
+        { match: /^(?:packages?|packets?|packs?|pkgs?)$/i, name: 'pack', plural: 'packs', container: true },
+        { match: /^bottles?$/i, name: 'bottle', plural: 'bottles', container: true }
+    ];
+
+    // Words that don't change what you'd buy. Anything doubtful (e.g. "ground", "dried") is
+    // left out on purpose: two separate lines are better than a wrong total.
+    const PREP_WORDS = new Set(['fresh', 'freshly', 'large', 'medium', 'small', 'chopped', 'minced', 'diced',
+        'sliced', 'grated', 'finely', 'roughly', 'coarsely', 'thinly', 'peeled', 'melted', 'softened', 'heaped', 'level']);
+    const LEADING_ADJECTIVES = new Set([...PREP_WORDS, 'boneless', 'skinless', 'bone-in', 'skin-on', 'ripe', 'dry', 'cooked', 'raw', 'lean', 'whole']);
+
+    const NUMBER = '(?:\\d+\\s+\\d+/\\d+|\\d+/\\d+|\\d+(?:\\.\\d+)?)';
+    const QUANTITY = new RegExp(`^(${NUMBER})(?:\\s*(?:-|–|to)\\s*(${NUMBER}))?(?![\\d%/])\\s*`, 'i');
+
+    function toNumber(text) {
+        return text.trim().split(/\s+/).reduce((sum, part) => {
+            const [top, bottom] = part.split('/');
+            return sum + (bottom ? top / bottom : Number(top));
+        }, 0);
+    }
+
+    function singular(word) {
+        if (/(?:ss|us|is)$/.test(word) || word.length < 4) return word;
+        if (/ies$/.test(word)) return word.replace(/ies$/, 'y');
+        if (/(?:o|ch|sh|x|ss)es$/.test(word)) return word.replace(/es$/, '');
+        return word.replace(/s$/, '');
+    }
+
+    function plural(name) {
+        if (/s$/.test(name)) return name;
+        if (/[^aeiou]y$/.test(name)) return name.replace(/y$/, 'ies');
+        return name + (/(?:tomato|potato|mango|ch|sh|x)$/.test(name) ? 'es' : 's');
+    }
+
+    // Split a line such as "2 large onions, diced" into an amount and what it is.
+    // `unclear` lines are listed exactly as written and never added together.
+    function parseIngredient(line) {
+        const original = line.replace(/^[▢☐□•*]\s*|^[-–]\s+/, '').replace(/\s+/g, ' ').trim();
+        const unclear = { original, unclear: true, key: original.toLowerCase() };
+
+        let rest = original
+            .replace(/(\d)?\s*([¼½¾⅓⅔⅛⅜⅝⅞⅙⅚⅕⅖⅗⅘])/g, (m, whole, f) => (whole ? whole + ' ' : m.startsWith(' ') ? ' ' : '') + FRACTIONS[f])
+            .replace(/⁄/g, '/')
+            .replace(/^(\d+),(\d{3})(?!\d)/, '$1$2').replace(/^(\d+),(\d{1,2})(?!\d)/, '$1.$2') // 1,000 g and 1,5 kg
+            .replace(/\([^()]*\)/g, ' ').replace(/\([^()]*\)/g, ' ').replace(/[()]/g, ' ')
+            .replace(/\s+/g, ' ').trim();
+
+        let quantity = null;
+        const amount = rest.match(QUANTITY);
+        if (amount) {
+            quantity = toNumber(amount[2] || amount[1]); // for "2-3" buy enough for 3
+            rest = rest.slice(amount[0].length);
+        }
+        // "1 tsp each salt and cumin", "2 x 400g tins", "1-inch piece of ginger"
+        if (/\beach\b/i.test(rest) || (amount && /^(?:[-x×+]|inch|cm|mm|")/i.test(rest)) || !Number.isFinite(quantity ?? 0)) {
+            return unclear;
+        }
+        // "1 14-oz can tomatoes"
+        if (amount) rest = rest.replace(/^\d+(?:\.\d+)?[- ]?(?:oz|ounces?|g|ml)\b[. -]*(?=(?:cans?|tins?|jars?|pack\w*|bottles?)\b)/i, '');
+
+        let unit = null;
+        const unitWord = amount && rest.match(/^([a-z]+)\.?(?=[\s/,]|$)/i);
+        if (unitWord) {
+            unit = UNITS.find(u => u.match.test(unitWord[1])) || null;
+            if (unit) {
+                // also drop a second measurement: "600g / 1.3lb chicken"
+                rest = rest.slice(unitWord[0].length)
+                    .replace(new RegExp(`^\\s*/\\s*${NUMBER}\\s*[a-z]+\\b\\.?`, 'i'), '')
+                    .replace(/^\s*of\b/i, '').trim();
             }
+        }
+
+        const words = (text) => text.toLowerCase().split(/[\s,]+/).filter(Boolean);
+        const [beforeComma] = rest.split(',');
+        // "onion, diced" -> "onion", but keep "boneless, skinless chicken thighs" whole
+        if (words(beforeComma).some(word => !LEADING_ADJECTIVES.has(word))) rest = beforeComma;
+
+        const name = words(rest.replace(/\b(?:to taste|for (?:serving|garnish|frying|greasing|dusting)|as needed|plus (?:more|extra)\b.*|optional)\b/gi, ' '))
+            .filter(word => !PREP_WORDS.has(word))
+            .join(' ')
+            .replace(/[.;:]+$/, '');
+        if (!name) return unclear;
+
+        let key = name.split(' ').map((word, i, all) => (i === all.length - 1 ? singular(word) : word)).join(' ');
+        if (!unit && quantity !== null && / clove$/.test(key)) { // "3 garlic cloves" = "3 cloves garlic"
+            key = key.replace(/ clove$/, '');
+            return { original, quantity, unit: 'clove', name: key, key };
+        }
+        return {
+            original,
+            quantity: quantity === null ? null : quantity * (unit?.factor || 1),
+            unit: unit ? unit.name : '',
+            name,
+            key: unit?.container ? `${unit.name} ${key}` : key
+        };
+    }
+
+    function formatQuantity(value) {
+        const whole = Math.floor(value + 0.01);
+        const part = value - whole;
+        if (part < 0.02) return String(whole);
+        const fraction = Object.entries(FRACTIONS).find(([, text]) => Math.abs(toNumber(text) - part) < 0.01);
+        if (fraction) return (whole || '') + fraction[0];
+        return String(Math.round(value * 100) / 100);
+    }
+
+    function formatAmount(quantity, unitName) {
+        if ((unitName === 'g' || unitName === 'ml') && quantity >= 1000) {
+            return `${Math.round(quantity / 10) / 100} ${unitName === 'g' ? 'kg' : 'l'}`;
+        }
+        const unit = UNITS.find(u => u.name === unitName);
+        const label = unit && unit.plural && quantity > 1 ? unit.plural : unitName;
+        return `${formatQuantity(quantity)} ${label}`.trim();
+    }
+
+    // Returns [{ label, sources }] with matching ingredients added together
+    function buildShoppingItems(plan) {
+        const groups = new Map();
+        MEAL_PLAN_DAYS.forEach(day => {
+            (plan.days[day] || []).forEach(recipeId => {
+                const recipe = getRecipeById(recipeId);
+                if (!recipe) return;
+                toCookingLines(recipe.ingredients).filter(line => !line.isHeading).forEach(line => {
+                    const item = parseIngredient(line.text);
+                    const groupKey = (item.unclear ? '=' : '') + item.key;
+                    if (!groups.has(groupKey)) groups.set(groupKey, []);
+                    groups.get(groupKey).push({ ...item, recipe: recipe.title });
+                });
+            });
         });
 
-        const ingredientsText = allIngredients.join('\n').trim();
+        return Array.from(groups.values()).map(items => {
+            const first = items[0];
+            const sources = items.map(item => ({ recipe: item.recipe, original: item.original }));
+            const sortBy = first.name || first.key;
+            if (items.length === 1) return { label: first.original, sources, sortBy };
+            if (first.unclear) return { label: `${first.original} (×${items.length})`, sources, sortBy };
 
-        if (!ingredientsText) {
-            showToast('No ingredients - add recipes to your meal plan first');
+            const totals = new Map();
+            items.filter(item => item.quantity !== null).forEach(item => {
+                totals.set(item.unit, (totals.get(item.unit) || 0) + item.quantity);
+            });
+            const amounts = Array.from(totals, ([unit, quantity]) => formatAmount(quantity, unit));
+            if (amounts.length && items.some(item => item.quantity === null)) amounts.push('a little extra');
+
+            const justCounted = totals.size === 1 && totals.has('');
+            const name = justCounted ? (totals.get('') > 1 ? plural(singularName(first)) : singularName(first)) : first.name;
+            const label = `${amounts.join(' + ')} ${name}`.trim();
+            return { label: label.charAt(0).toUpperCase() + label.slice(1), sources, sortBy };
+        }).sort((a, b) => a.sortBy.localeCompare(b.sortBy));
+    }
+
+    function singularName(item) {
+        return item.name.split(' ').map((word, i, all) => (i === all.length - 1 ? singular(word) : word)).join(' ');
+    }
+
+    let shoppingPlanId = null;
+
+    // Ticks and extra items are stored on the meal plan, so they sync between devices
+    function getShoppingState(plan) {
+        const shopping = plan.shopping || {};
+        return { ticked: shopping.ticked || [], extras: shopping.extras || [] };
+    }
+
+    function getShoppingList(plan) {
+        const { ticked, extras } = getShoppingState(plan);
+        return [
+            ...extras.map(text => ({ label: text, sources: [], isExtra: true })),
+            ...buildShoppingItems(plan)
+        ].map(item => ({ ...item, ticked: ticked.includes(item.label) }));
+    }
+
+    function updateShopping(change) {
+        const mealPlans = getMealPlans();
+        const plan = mealPlans.find(p => p.id === shoppingPlanId);
+        if (!plan) return;
+        const next = { ...getShoppingState(plan), ...change(getShoppingState(plan)) };
+        plan.shopping = next;
+        // Forget ticks for things that are no longer on the list
+        const labels = getShoppingList(plan).map(item => item.label);
+        plan.shopping = { ...next, ticked: next.ticked.filter(label => labels.includes(label)) };
+        plan.updatedAt = new Date().toISOString();
+        saveMealPlans(mealPlans);
+        renderShoppingList();
+    }
+
+    function openShoppingList(planId) {
+        shoppingPlanId = planId;
+        elements.shoppingAddInput.value = '';
+        openModal(elements.modalShopping);
+        renderShoppingList();
+    }
+
+    function renderShoppingList() {
+        if (elements.modalShopping.hidden) return;
+        const plan = getMealPlans().find(p => p.id === shoppingPlanId);
+        if (!plan) { // deleted on another device
+            closeModal(elements.modalShopping);
             return;
         }
 
-        // Update modal
-        if (elements.ingredientsModalTitle) {
-            elements.ingredientsModalTitle.textContent = `Ingredients: ${plan.name}`;
-        }
-        if (elements.ingredientsListTextarea) {
-            elements.ingredientsListTextarea.value = ingredientsText;
-        }
+        const list = getShoppingList(plan);
+        const renderItem = (item) => {
+            const details = item.sources.length > 1
+                ? item.sources.map(source => `<li>${escapeHtml(source.original)} <em>(${escapeHtml(source.recipe)})</em></li>`).join('')
+                : '';
+            return `
+                <div class="shopping-item ${item.ticked ? 'ticked' : ''}">
+                    <label>
+                        <input type="checkbox" ${item.ticked ? 'checked' : ''}>
+                        <span>
+                            ${escapeHtml(item.label)}
+                            ${item.sources.length === 1 ? `<small>${escapeHtml(item.sources[0].recipe)}</small>` : ''}
+                        </span>
+                    </label>
+                    ${item.isExtra ? '<button type="button" class="btn btn-icon btn-sm shopping-remove" aria-label="Remove item">&times;</button>' : ''}
+                    ${details ? `<details><summary>From ${item.sources.length} places</summary><ul>${details}</ul></details>` : ''}
+                </div>`;
+        };
 
-        // Show modal
-        openModal(elements.modalIngredients);
+        const toBuy = list.filter(item => !item.ticked);
+        const ticked = list.filter(item => item.ticked);
+        document.getElementById('shopping-title').textContent = `Shopping list: ${plan.name}`;
+        elements.shoppingItems.innerHTML =
+            (list.length === 0 ? '<p class="help-text">Nothing here yet. Add recipes to this meal plan, or add items above.</p>' : '') +
+            (list.length > 0 && toBuy.length === 0 ? '<p class="shopping-all-done">All done!</p>' : '') +
+            toBuy.map(renderItem).join('') +
+            (ticked.length ? `<h3 class="shopping-ticked-heading">Got it (${ticked.length})</h3>` : '') +
+            ticked.map(renderItem).join('');
+
+        elements.shoppingItems.querySelectorAll('.shopping-item').forEach((row, i) => {
+            row.dataset.label = [...toBuy, ...ticked][i].label;
+        });
+        document.getElementById('shopping-untick').hidden = ticked.length === 0;
+        document.getElementById('shopping-copy').disabled = toBuy.length === 0;
     }
 
-    function copyIngredientsFromModal() {
-        const text = elements.ingredientsListTextarea?.value || '';
-        if (text) {
-            navigator.clipboard.writeText(text).then(() => {
-                showToast('Ingredients copied to clipboard!');
-            }).catch(() => {
-                // Select all text as fallback
-                elements.ingredientsListTextarea.select();
-                showToast('Press Ctrl+C to copy');
-            });
-        }
+    function setupShoppingList() {
+        elements.shoppingItems.addEventListener('change', (e) => {
+            const label = e.target.closest('.shopping-item').dataset.label;
+            const isTicked = e.target.checked;
+            updateShopping(({ ticked }) => ({
+                ticked: [...ticked.filter(other => other !== label), ...(isTicked ? [label] : [])]
+            }));
+        });
+        elements.shoppingItems.addEventListener('click', (e) => {
+            if (!e.target.closest('.shopping-remove')) return;
+            const label = e.target.closest('.shopping-item').dataset.label;
+            updateShopping(({ extras }) => ({ extras: extras.filter(text => text !== label) }));
+        });
+        document.getElementById('shopping-add-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const text = elements.shoppingAddInput.value.trim();
+            if (!text) return;
+            updateShopping(({ extras }) => ({ extras: extras.includes(text) ? extras : [...extras, text] }));
+            elements.shoppingAddInput.value = '';
+        });
+        document.getElementById('shopping-untick').addEventListener('click', () => updateShopping(() => ({ ticked: [] })));
+        document.getElementById('shopping-copy').addEventListener('click', async () => {
+            const plan = getMealPlans().find(p => p.id === shoppingPlanId);
+            if (!plan) return;
+            try {
+                await navigator.clipboard.writeText(getShoppingList(plan)
+                    .filter(item => !item.ticked).map(item => item.label).join('\n'));
+                showToast('Shopping list copied!');
+            } catch {
+                showToast("Couldn't copy the list on this device");
+            }
+        });
     }
 
     function generateMealPlanSubmenu(recipeId) {
@@ -4705,7 +5193,7 @@
             editPhotosPreview.innerHTML = allPhotos.map((photo, index) => {
                 const photoUrl = photo.dataUrl || photo.storageUrl || photo;
                 return `
-                    <div class="edit-photo-item" style="background-image: url('${photoUrl}')" data-index="${index}">
+                    <div class="edit-photo-item" style="background-image: ${cssImage(photoUrl)}" data-index="${index}">
                         <button type="button" class="remove-photo" data-index="${index}">&times;</button>
                     </div>
                 `;
@@ -4783,7 +5271,7 @@
             if (currentViewingRecipe && confirm('Delete this recipe?')) {
                 const recipeId = currentViewingRecipe.id;
                 closeModal(elements.modalView);
-                await deleteRecipeById(recipeId);
+                deleteRecipeById(recipeId);
                 renderRecipes();
                 renderTagsFilter();
                 renderFolders();
@@ -4995,6 +5483,8 @@
         // Keyboard shortcuts
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
+                // Cooking mode closes itself and returns to the recipe
+                if (elements.cookingMode.open) return;
                 // Exit bulk select mode first
                 if (bulkSelectMode) {
                     exitBulkSelectMode();
@@ -5226,18 +5716,15 @@
                 }
             });
         }
-        if (elements.btnCopyIngredients) {
-            elements.btnCopyIngredients.addEventListener('click', () => {
+        if (elements.btnShoppingList) {
+            elements.btnShoppingList.addEventListener('click', () => {
                 if (!currentFilter.startsWith('mealplan:')) return;
                 const planId = currentFilter.replace('mealplan:', '');
-                showIngredientsModal(planId);
+                openShoppingList(planId);
             });
         }
 
-        // Ingredients modal copy button
-        if (elements.btnCopyIngredientsModal) {
-            elements.btnCopyIngredientsModal.addEventListener('click', copyIngredientsFromModal);
-        }
+        setupShoppingList();
 
         // Recipe picker search
         if (elements.recipePickerSearch) {
@@ -5310,95 +5797,156 @@
         }
     }
 
-    function handleLogout() {
-        // Clear auth data
+    function showAuthSection(name) {
+        ['question', 'sign-in', 'not-ivy'].forEach(section => {
+            document.getElementById(`auth-${section}-section`).hidden = section !== name;
+        });
+        document.getElementById('auth-password').value = '';
+        showSignInMessage('');
+    }
+
+    function showSignInMessage(message, isError = false) {
+        const element = document.getElementById('auth-sign-in-message');
+        element.textContent = message;
+        element.hidden = !message;
+        element.classList.toggle('auth-error', isError);
+    }
+
+    function showSignIn(message = '') {
+        if (!document.getElementById('auth-overlay').hidden) return;
+        showAuthSection('sign-in');
+        showSignInMessage(message);
+        showAuthOverlay();
+        document.getElementById('auth-email').focus();
+    }
+
+    async function handleLogout() {
+        // This device was in Ivy mode from before there were accounts
+        if (isIvy && !signedIn) {
+            showSignIn();
+            return;
+        }
+
+        const wasSignedIn = signedIn;
         localStorage.removeItem(AUTH_KEY);
         isIvy = false;
-
-        // Reset auth overlay to initial state
-        const questionSection = document.getElementById('auth-question-section');
-        const passwordSection = document.getElementById('auth-password-section');
-        const notIvySection = document.getElementById('auth-not-ivy-section');
-        const passwordInput = document.getElementById('auth-password');
-        const passwordError = document.getElementById('auth-password-error');
-
-        if (questionSection) questionSection.hidden = false;
-        if (passwordSection) passwordSection.hidden = true;
-        if (notIvySection) notIvySection.hidden = true;
-        if (passwordInput) passwordInput.value = '';
-        if (passwordError) passwordError.hidden = true;
-
-        // Show auth overlay
+        signedIn = false;
+        if (wasSignedIn) {
+            try {
+                await auth.signOut();
+            } catch (e) {
+                console.error('Error signing out:', e);
+            }
+        }
+        updateUIForAuth();
+        showAuthSection('question');
         showAuthOverlay();
-        showToast('Logged out successfully');
+        if (wasSignedIn) showToast('Logged out successfully');
+    }
+
+    function signInErrorMessage(error) {
+        switch (error.code) {
+            case 'auth/operation-not-allowed':
+            case 'auth/configuration-not-found':
+                return "Signing in hasn't been set up yet. See FIREBASE_SETUP.md.";
+            case 'auth/network-request-failed':
+                return "Can't connect. Check your internet and try again.";
+            case 'auth/too-many-requests':
+                return 'Too many tries. Wait a few minutes, or reset your password.';
+            case 'auth/invalid-email':
+                return "That doesn't look like an email address.";
+            case 'auth/wrong-password':
+            case 'auth/user-not-found':
+            case 'auth/invalid-credential':
+            case 'auth/invalid-login-credentials':
+                return "That's not right. Try again!";
+            default:
+                return `Couldn't sign in (${error.code || error.message}).`;
+        }
+    }
+
+    function startAuth() {
+        if (!auth) return;
+        auth.onAuthStateChanged((user) => {
+            signedIn = Boolean(user);
+            if (!signedIn) {
+                updateUIForAuth();
+                return;
+            }
+            setAuth(true);
+            hideAuthOverlay();
+            updateUIForAuth();
+            renderFolders();
+            renderMealPlans();
+            // Send anything that was refused or queued before signing in
+            Object.values(collections).forEach(pushPending);
+        });
     }
 
     function setupAuthOverlay() {
-        const overlay = document.getElementById('auth-overlay');
-        if (!overlay) return;
-
-        const yesBtn = document.getElementById('auth-yes');
-        const noBtn = document.getElementById('auth-no');
-        const passwordSection = document.getElementById('auth-password-section');
-        const questionSection = document.getElementById('auth-question-section');
-        const notIvySection = document.getElementById('auth-not-ivy-section');
+        const emailInput = document.getElementById('auth-email');
         const passwordInput = document.getElementById('auth-password');
-        const submitPasswordBtn = document.getElementById('auth-submit-password');
-        const continueBtn = document.getElementById('auth-continue');
-        const passwordError = document.getElementById('auth-password-error');
+        const submitBtn = document.getElementById('auth-submit-password');
 
-        if (yesBtn) {
-            yesBtn.addEventListener('click', () => {
-                questionSection.hidden = true;
-                passwordSection.hidden = false;
+        document.getElementById('auth-yes').addEventListener('click', () => {
+            showAuthSection('sign-in');
+            emailInput.focus();
+        });
+        document.getElementById('auth-no').addEventListener('click', () => showAuthSection('not-ivy'));
+
+        document.getElementById('auth-sign-in-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (!auth) {
+                showSignInMessage("Can't connect. Check your internet, then reload the page.", true);
+                return;
+            }
+            submitBtn.disabled = true;
+            showSignInMessage('');
+            try {
+                await auth.signInWithEmailAndPassword(emailInput.value.trim(), passwordInput.value);
+                passwordInput.value = '';
+                showToast('hi bh (:');
+                // Check for new suggestions after a brief delay
+                setTimeout(checkForNewSuggestions, 500);
+            } catch (error) {
+                showSignInMessage(signInErrorMessage(error), true);
+                passwordInput.value = '';
                 passwordInput.focus();
-            });
-        }
+            } finally {
+                submitBtn.disabled = false;
+            }
+        });
 
-        if (noBtn) {
-            noBtn.addEventListener('click', () => {
-                questionSection.hidden = true;
-                notIvySection.hidden = false;
-            });
-        }
-
-        if (submitPasswordBtn) {
-            submitPasswordBtn.addEventListener('click', () => {
-                const password = passwordInput.value;
-                if (password === IVY_PASSWORD) {
-                    setAuth(true);
-                    hideAuthOverlay();
-                    updateUIForAuth();
-                    renderFolders();
-                    renderMealPlans();
-                    showToast('hi bh (:');
-                    // Check for new suggestions after a brief delay
-                    setTimeout(checkForNewSuggestions, 500);
-                } else {
-                    passwordError.hidden = false;
-                    passwordInput.value = '';
-                    passwordInput.focus();
+        document.getElementById('auth-forgot').addEventListener('click', async () => {
+            const email = emailInput.value.trim();
+            if (!email || !auth) {
+                showSignInMessage('Type your email address above first.', true);
+                emailInput.focus();
+                return;
+            }
+            try {
+                await auth.sendPasswordResetEmail(email);
+            } catch (error) {
+                if (error.code !== 'auth/user-not-found') {
+                    showSignInMessage(signInErrorMessage(error), true);
+                    return;
                 }
-            });
-        }
+            }
+            showSignInMessage('If that address has an account, a reset email is on its way.');
+        });
 
-        if (passwordInput) {
-            passwordInput.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    submitPasswordBtn.click();
-                }
-            });
-        }
+        document.getElementById('auth-cancel').addEventListener('click', () => {
+            if (localStorage.getItem(AUTH_KEY)) hideAuthOverlay();
+            else showAuthSection('question');
+        });
 
-        if (continueBtn) {
-            continueBtn.addEventListener('click', () => {
-                setAuth(false);
-                hideAuthOverlay();
-                updateUIForAuth();
-                renderFolders();
-                // Non-Ivy users don't get a toast, the message is shown in the auth overlay
-            });
-        }
+        document.getElementById('auth-continue').addEventListener('click', () => {
+            setAuth(false);
+            hideAuthOverlay();
+            updateUIForAuth();
+            renderFolders();
+            // Non-Ivy users don't get a toast, the message is shown in the auth overlay
+        });
     }
 
     function updateUIForAuth() {
@@ -5408,6 +5956,10 @@
         const addMealPlanBtn = document.getElementById('btn-add-meal-plan');
         const bulkSelectBtn = document.getElementById('btn-bulk-select');
         const mealPlanActions = document.getElementById('meal-plan-actions');
+
+        // Visitors can suggest one recipe at a time, but not import whole lists
+        elements.btnImport.hidden = !isIvy;
+        elements.btnBulkImport.hidden = !isIvy;
 
         if (!isIvy) {
             // Change "Add Recipe" to "Suggest Recipe" for non-Ivy users
@@ -5461,7 +6013,7 @@
         // Update logout button text
         const logoutText = document.getElementById('logout-text');
         if (logoutText) {
-            logoutText.textContent = isIvy ? 'Log Out (Ivy)' : 'Switch User';
+            logoutText.textContent = signedIn ? 'Log Out (Ivy)' : isIvy ? 'Sign In' : 'Switch User';
         }
 
         // Re-render recipes to update action buttons
@@ -5514,7 +6066,7 @@
         card.dataset.id = recipe.id;
 
         const imageHtml = recipe.image
-            ? `<div class="suggestion-card-image" style="background-image: url('${recipe.image}')"></div>`
+            ? `<div class="suggestion-card-image" style="background-image: ${cssImage(recipe.image)}"></div>`
             : `<div class="suggestion-card-placeholder">
                 <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1">
                     <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"></path>
@@ -5810,7 +6362,7 @@
     // Initialize
     // ============================================
 
-    async function init() {
+    function init() {
         // Check auth status first
         const hasAuthed = checkAuth();
 
@@ -5822,43 +6374,8 @@
             console.error('Firebase init error:', e);
         }
 
-        // Show loading indicator
-        if (elements.recipeGrid) {
-            elements.recipeGrid.innerHTML = '<div class="loading-indicator">Loading recipes...</div>';
-        }
-
-        // Try to load from cloud first (wrapped in try-catch to ensure app still works if cloud fails)
-        try {
-            if (firebaseInitialized) {
-                await loadFromCloud();
-                setupCloudListeners();
-                initCloudSyncButton();
-
-                // Check if we need to sync local data to cloud
-                const localRecipesData = localStorage.getItem(STORAGE_KEY);
-                const localRecipes = localRecipesData ? JSON.parse(localRecipesData) : [];
-
-                // If cloud is empty but we have local recipes, sync them to cloud
-                if (cloudRecipes && cloudRecipes.length === 0 && localRecipes.length > 0) {
-                    console.log('Cloud is empty but found local recipes. Syncing to cloud...');
-                    await syncLocalToCloud();
-                    await loadFromCloud();
-                }
-            } else {
-                initCloudSyncButton();
-            }
-        } catch (e) {
-            console.error('Error during cloud initialization:', e);
-            cloudRecipes = cloudRecipes || [];
-            cloudFolders = cloudFolders || [];
-            cloudMealPlans = cloudMealPlans || [];
-        }
-
-        // Render UI - wrap each in try-catch so one failure doesn't break everything
-        try { renderRecipes(); } catch (e) { console.error('renderRecipes error:', e); }
-        try { renderTagsFilter(); } catch (e) { console.error('renderTagsFilter error:', e); }
-        try { renderFolders(); } catch (e) { console.error('renderFolders error:', e); }
-        try { renderMealPlans(); } catch (e) { console.error('renderMealPlans error:', e); }
+        // Show what's saved on this device straight away; the cloud copy is merged in when it arrives
+        renderAll();
 
         // CRITICAL: Always set up event listeners
         try {
@@ -5867,12 +6384,25 @@
             console.error('CRITICAL: setupEventListeners error:', e);
         }
 
+        try {
+            initCloudSyncButton();
+            if (firebaseInitialized) {
+                startCloudSync();
+            } else {
+                settleCloud();
+            }
+        } catch (e) {
+            console.error('Error starting cloud sync:', e);
+            giveUpWaiting();
+        }
+
         try { setupBookmarklet(); } catch (e) { console.error('setupBookmarklet error:', e); }
         try { setupAuthOverlay(); } catch (e) { console.error('setupAuthOverlay error:', e); }
         try { setupCollapsibleSections(); } catch (e) { console.error('setupCollapsibleSections error:', e); }
         try { loadViewModePreference(); } catch (e) { console.error('loadViewModePreference error:', e); }
         try { checkUrlParams(); } catch (e) { console.error('checkUrlParams error:', e); }
         try { checkClippedRecipe(); } catch (e) { console.error('checkClippedRecipe error:', e); }
+        try { setupCookingMode(); resumeCookingMode(); } catch (e) { console.error('cooking mode error:', e); }
         try { handleSharedFiles(); } catch (e) { console.error('handleSharedFiles error:', e); }
         try { registerServiceWorker(); } catch (e) { console.error('registerServiceWorker error:', e); }
 
@@ -5882,6 +6412,8 @@
         } else {
             try { updateUIForAuth(); } catch (e) { console.error('updateUIForAuth error:', e); }
         }
+
+        try { startAuth(); } catch (e) { console.error('startAuth error:', e); }
     }
 
     // Start the app
