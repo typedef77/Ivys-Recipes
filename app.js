@@ -1413,6 +1413,21 @@
     // View and filter state
     let currentViewMode = 'grid'; // 'grid' or 'list'
     let currentTimeFilter = 'all'; // 'all', '30', '60', '90', '120'
+
+    const SORT_KEY = 'ivys_sort';
+    const addedAt = (recipe) => new Date(recipe.createdAt).getTime() || 0;
+    const byNewest = (a, b) => addedAt(b) - addedAt(a);
+    const byName = (a, b) => (a.title || '').trim().localeCompare((b.title || '').trim(), undefined, { numeric: true, sensitivity: 'base' });
+    const SORT_ORDERS = {
+        newest: byNewest,
+        oldest: (a, b) => addedAt(a) - addedAt(b),
+        'name-az': (a, b) => byName(a, b) || byNewest(a, b),
+        'name-za': (a, b) => byName(b, a) || byNewest(a, b),
+        // recipes without a time go last
+        quickest: (a, b) => (getTotalTime(a) || Number.MAX_SAFE_INTEGER) - (getTotalTime(b) || Number.MAX_SAFE_INTEGER) || byName(a, b)
+    };
+    let currentSort = localStorage.getItem(SORT_KEY);
+    if (!Object.hasOwn(SORT_ORDERS, currentSort || '')) currentSort = 'newest';
     let bulkSelectMode = false;
     let selectedRecipes = new Set();
 
@@ -1422,7 +1437,10 @@
 
     function parseTimeToMinutes(timeStr) {
         if (!timeStr) return null;
-        const str = timeStr.toLowerCase().trim();
+        // "1 1/2 hours" and "1½ hours" -> "1.5 hours"
+        const str = timeStr.toLowerCase().trim()
+            .replace(/[¼½¾⅓⅔⅛⅜⅝⅞⅙⅚⅕⅖⅗⅘]/g, f => ` ${FRACTIONS[f]}`)
+            .replace(/(?:\d+\s+)?\d+\/\d+/g, text => toNumber(text).toFixed(2));
         let total = 0;
 
         // Match hours
@@ -1462,9 +1480,7 @@
         // Close any open card menus before rebuilding DOM (dropdown may be in body)
         closeAllCardMenus();
         const recipes = getRecipes();
-        let filtered = recipes;
-
-        filtered.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+        let filtered = [...recipes].sort(SORT_ORDERS[currentSort]);
 
         // Get the suggested folder ID
         const suggestedFolder = getFolders().find(f => f.name === SUGGESTED_FOLDER_NAME);
@@ -1580,6 +1596,7 @@
 
         // Show/hide meal plan actions (only for Ivy when viewing a meal plan)
         const isViewingMealPlan = currentFilter.startsWith('mealplan:');
+        document.getElementById('sort-container').hidden = isViewingMealPlan; // those are in day order
         if (elements.mealPlanActions) {
             elements.mealPlanActions.hidden = !isViewingMealPlan || !isIvy;
         }
@@ -2404,9 +2421,8 @@
         const ingredients = (recipe.ingredients || '').split('\n').filter(Boolean);
         if (ingredients.length > 0) {
             elements.viewIngredientsSection.hidden = false;
-            document.getElementById('view-ingredients').innerHTML = ingredients.map(ing =>
-                `<li>${escapeHtml(ing)}</li>`
-            ).join('');
+            showChosenServings();
+            renderViewIngredients();
         } else {
             elements.viewIngredientsSection.hidden = true;
         }
@@ -2545,14 +2561,14 @@
             return `
                 <label class="cooking-item">
                     <input type="checkbox">
-                    <span>${kind === 'step' ? `<b>${number}.</b> ` : ''}${escapeHtml(line.text)}</span>
+                    <span>${kind === 'step' ? `<b>${number}.</b> ` : ''}${escapeHtml(line.text)}${renderIngredientNote(line)}</span>
                 </label>`;
         }).join('');
 
         // The text is part of the value so ticks don't move to other lines if the recipe is edited
         const items = lines.filter(line => !line.isHeading);
         container.querySelectorAll('input').forEach((input, i) => {
-            input.value = `${kind}:${i}:${items[i].text}`;
+            input.value = `${kind}:${i}:${items[i].key || items[i].text}`;
             input.checked = done.includes(input.value);
         });
     }
@@ -2616,13 +2632,18 @@
             sessionStorage.setItem(COOKING_NOW_KEY, recipe.id);
         } catch { /* it just won't reopen after a reload */ }
 
-        const ingredients = toCookingLines(recipe.ingredients);
+        const ingredients = getScaledLines(recipe);
         const steps = toCookingSteps(recipe.instructions);
         const progress = readCookingProgress()[recipe.id];
         const done = progress ? progress.done : [];
 
         document.getElementById('cooking-title').textContent = recipe.title;
-        document.getElementById('cooking-servings').textContent = recipe.servings ? `Serves ${recipe.servings}` : '';
+        const { base, label, known } = parseServings(recipe.servings);
+        const chosen = getChosenServings(recipe);
+        const amount = Number(chosen.toFixed(2));
+        document.getElementById('cooking-servings').textContent = chosen === base
+            ? (recipe.servings ? `Serves ${recipe.servings}` : '')
+            : `Amounts for ${amount} ${label}.${known ? ` Recipe: ${recipe.servings}.` : ''} Times and amounts in the steps aren't changed.`;
         renderCookingList(elements.cookingIngredients, 'ingredient', ingredients, done);
         renderCookingList(elements.cookingSteps, 'step', steps, done);
 
@@ -2669,6 +2690,7 @@
     function setupCookingMode() {
         const dialog = elements.cookingMode;
 
+        setupServingsAdjuster();
         document.getElementById('btn-start-cooking').addEventListener('click', () => {
             if (currentViewingRecipe) openCookingMode(currentViewingRecipe);
         });
@@ -3832,6 +3854,41 @@
     // Time Filter Functions
     // ============================================
 
+    function setSort(value) {
+        currentSort = value;
+        try {
+            localStorage.setItem(SORT_KEY, value);
+        } catch { /* it just won't be remembered */ }
+        showCurrentSort();
+        renderRecipes();
+    }
+
+    function showCurrentSort() {
+        document.querySelectorAll('.sort-option').forEach(option => {
+            const isCurrent = option.dataset.sort === currentSort;
+            option.classList.toggle('active', isCurrent);
+            option.setAttribute('aria-pressed', String(isCurrent));
+            if (isCurrent) document.getElementById('btn-sort').title = `Sorted by: ${option.textContent.trim()}`;
+        });
+        document.getElementById('btn-sort').classList.toggle('active', currentSort !== 'newest');
+    }
+
+    function setupSorting() {
+        const button = document.getElementById('btn-sort');
+        const dropdown = document.getElementById('sort-dropdown');
+        showCurrentSort();
+        button.addEventListener('click', () => { dropdown.hidden = !dropdown.hidden; });
+        dropdown.addEventListener('click', (e) => {
+            const option = e.target.closest('.sort-option');
+            if (!option) return;
+            dropdown.hidden = true;
+            setSort(option.dataset.sort);
+        });
+        document.addEventListener('click', (e) => {
+            if (!e.target.closest('#sort-container')) dropdown.hidden = true;
+        }, true);
+    }
+
     function setTimeFilter(value) {
         currentTimeFilter = value;
 
@@ -4289,6 +4346,290 @@
 
     function singularName(item) {
         return item.name.split(' ').map((word, i, all) => (i === all.length - 1 ? singular(word) : word)).join(' ');
+    }
+
+    // ============================================
+    // Servings Adjuster
+    // ============================================
+
+    const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'];
+    const KITCHEN_FRACTIONS = ['1/8', '1/4', '1/3', '3/8', '1/2', '5/8', '2/3', '3/4', '7/8'];
+    // Written out in full, these units take an "s"
+    const LONG_UNIT = /^((?:tea|table)spoon|cup|(?:kilo)?gram|kilo|(?:milli)?lit(?:er|re)|ounce|pound|clove|pinch|bunch|sprig|stick|slice|can|tin|jar|package|packet|pack|bottle)(?:e?s)?$/i;
+    const COUNT_WORDS = /^(?:heads?|pieces?|stalks?|ribs?|ears?|fillets?|sheets?|knobs?|handfuls?|pints?|quarts?|gallons?|loaf|loaves|blocks?|cubes?|strips?|squares?|wedges?|bags?|box|boxes|cartons?|tubs?|sachets?|envelopes?|dash|dashes|drops?|splash|splashes|scoops?)$/i;
+    const NO_PLURAL = /^(?:garlic|fish|salmon|bacon|rice|flour|butter|salt|pepper|sugar|ginger|celery|broccoli|parsley|cilantro|coriander|basil|mint|water|milk|cream|cheese|stock|broth|oil|dozen|beef|pork|lamb|meat|zest|juice|corn|spinach|lettuce|kale)$/i;
+    const IRREGULAR_PLURALS = { leaf: 'leaves', loaf: 'loaves', half: 'halves', cookie: 'cookies', brownie: 'brownies', chilli: 'chillies', chili: 'chilies' };
+    const NOT_AN_AMOUNT = /^(?:inch|inches|in|cm|mm|degrees?|[cf]|minutes?|mins?|hours?|hrs?|days?|percent|x)$/i;
+
+    function inflect(word, isPlural) {
+        const lower = word.toLowerCase();
+        const irregular = Object.entries(IRREGULAR_PLURALS).find(pair => pair.includes(lower));
+        if (irregular) return isPlural ? irregular[1] : irregular[0];
+        if (NO_PLURAL.test(word)) return word;
+        return isPlural ? plural(word) : singular(word);
+    }
+
+    // Amounts you can actually measure: 1⅓ rather than 1.3333
+    function formatScaled(value, unit, useDecimals) {
+        const round = (places) => String(Number(value.toFixed(places)));
+        if (value < 0.05) return String(Number(value.toPrecision(1)));
+        if (unit && (unit.name === 'g' || unit.name === 'ml')) {
+            return unit.factor ? round(value < 0.1 ? 3 : 2) : round(value < 10 ? 1 : 0);
+        }
+        if (useDecimals) return round(2);
+
+        const whole = Math.floor(value);
+        const nearest = ['0/1', ...KITCHEN_FRACTIONS, '1/1']
+            .map(text => ({ text, error: Math.abs(whole + toNumber(text) - value) }))
+            .sort((a, b) => a.error - b.error)[0];
+        if (nearest.error > value * 0.05) return formatQuantity(value);
+        if (nearest.text === '0/1') return String(whole);
+        if (nearest.text === '1/1') return String(whole + 1);
+        const symbol = Object.keys(FRACTIONS).find(key => FRACTIONS[key] === nearest.text);
+        return (whole || '') + symbol;
+    }
+
+    // "1", "2" (for "1-2"), " ", "cup" -> "2½-5 cups"
+    function scaleAmount(from, to, separator, space, unitWord, factor) {
+        let unit = UNITS.find(u => u.match.test(unitWord)) || null;
+        let low = toNumber(from) * factor;
+        const high = to ? toNumber(to) * factor : low;
+        const useDecimals = /\./.test(from + (to || ''));
+        let word = unitWord;
+
+        // Too small for the measuring cup: use the next spoon down
+        if (!to && unit && unit.name === 'cup' && low < 0.24) {
+            unit = UNITS.find(u => u.name === 'tbsp');
+            low *= 16;
+            word = 'tbsp';
+            space = ' ';
+        }
+        if (!to && unit && unit.name === 'tbsp' && low < 0.99) {
+            unit = UNITS.find(u => u.name === 'tsp');
+            low *= 3;
+            word = 'tsp';
+            space = ' ';
+        }
+        if (!to && unit && unit.name === 'tsp' && low < 0.1) return '1 pinch';
+
+        const long = word.match(LONG_UNIT);
+        if (long && !space.includes('-')) {
+            const isPlural = (to ? high : low) > 1.01;
+            word = long[1] + (isPlural ? (/ch$/i.test(long[1]) ? 'es' : 's') : '');
+        }
+        const amount = formatScaled(low, unit, useDecimals) +
+            (to ? separator + formatScaled(high, unit, useDecimals) : '');
+        return amount + space + word;
+    }
+
+    // "2 large onions, diced" -> "1 large onion, diced"
+    function inflectIngredient(text, isPlural) {
+        const end = text.search(/\s*(?:[,(;/]|\s(?:for|with|without|or|plus|and|in|to|from|at|cut|about)\s|[+&]|$)/i);
+        const words = text.slice(0, end).split(/(\s+)/);
+        const isWord = (word) => /^[a-z]{3,}$/i.test(word);
+        let index = words.findIndex(word => COUNT_WORDS.test(word));
+        if (index === -1) {
+            const of = words.indexOf('of');
+            index = (of === -1 ? words.length : of) - 1;
+            // skip "finely chopped" at the end of "1 onion finely chopped"
+            while (index > 0 && (!words[index].trim() || PREP_WORDS.has(words[index].toLowerCase()) || /(?:ed|ly|less)$/i.test(words[index]))) index--;
+        }
+        if (index < 0 || !isWord(words[index]) || PREP_WORDS.has(words[index].toLowerCase())) return text;
+        words[index] = inflect(words[index], isPlural);
+        return words.join('') + text.slice(end);
+    }
+
+    // Returns { text, changed, check }. `check` means there is an amount in the line that
+    // can't be adjusted with confidence, so the original should be shown as well.
+    function scaleIngredient(original, factor) {
+        const unchanged = { text: original, changed: false, check: false };
+        if (factor === 1 || (original.length < 60 && original.endsWith(':'))) return unchanged;
+
+        const RANGE = `(${NUMBER})(?:(\\s*(?:-|–|to|or)\\s*)(${NUMBER}))?`;
+        const line = original
+            .replace(/(\d)?\s*([¼½¾⅓⅔⅛⅜⅝⅞⅙⅚⅕⅖⅗⅘])/g, (m, whole, f) => (whole ? whole + ' ' : /^\s/.test(m) ? ' ' : '') + FRACTIONS[f])
+            .replace(/⁄/g, '/')
+            .replace(/\b(\d{1,3}),(\d{3})(?!\d)/g, '$1$2')
+            .replace(/\b(\d+),(\d{1,2})(?!\d)/g, '$1.$2')
+            .replace(/\b(\d+)-(\d\/\d)(?!\d)/g, (m, whole, f) => (toNumber(f) < 1 && !/^\d+\/\d+-/.test(m) ? `${whole} ${f}` : m))
+            .replace(/\bhalf an?\b/gi, '1/2');
+
+        let prefix = line.match(/^(?:[▢☐□•*]\s*|[-–]\s+)?(?:(?:about|approx\.?|approximately|around|roughly|~)\s*)?/i)[0];
+        let rest = line.slice(prefix.length);
+        rest = rest.replace(/^(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b/i, word => NUMBER_WORDS.indexOf(word.toLowerCase()));
+
+        // "Juice of 1 lemon"
+        const partOf = rest.match(/^[a-z ]+\bof\s+(?=\d)/i);
+        if (partOf) {
+            prefix += partOf[0];
+            rest = rest.slice(partOf[0].length);
+        }
+
+        let mode = 'none';
+        let changed = false;
+        let check = false;
+        const lead = rest.match(new RegExp(`^${RANGE}(?![\\d%/.])(\\s*-?\\s*)([a-z]*)`, 'i'));
+        if (lead && !/^0\d/.test(rest)) {
+            let [matched, from, separator, to, space, word] = lead;
+            let after = rest.slice(matched.length);
+            const unit = UNITS.find(u => u.match.test(word));
+            changed = true;
+
+            if (unit && !unit.container && /^\.?[\s-]*(?:cans?|tins?|jars?|packages?|packets?|packs?|pkgs?|bottles?)\b/i.test(after)) {
+                // "400g tin tomatoes" is one tin
+                prefix += `${formatScaled(factor, null)} x `;
+                mode = 'times';
+            } else {
+                if (/^x$/i.test(word) || /^\s*×/.test(after)) mode = 'times';
+                else mode = unit && !unit.container ? 'measure' : 'count';
+
+                if (unit) {
+                    prefix += scaleAmount(from, to, separator, space, word, factor);
+                } else {
+                    prefix += scaleAmount(from, to, separator, '', '', factor);
+                    after = space + word + after;
+                    const before = toNumber(to || from) > 1;
+                    const now = toNumber(to || from) * factor > 1.01;
+                    if (mode === 'count' && before !== now && !space.includes('-') && !/^\s*\d/.test(after)) {
+                        const gap = after.match(/^\s*/)[0];
+                        after = gap + inflectIngredient(after.slice(gap.length), now);
+                    }
+                }
+                rest = after;
+            }
+        } else if (/^an?\s/i.test(rest)) {
+            check = true; // "A handful of basil"
+        }
+
+        // Other amounts in the same line: "1 cup (240 ml)", "1 egg plus 1 yolk", "Flour: 200g"
+        const others = new RegExp(`(^|[^\\w./%$£€-])${RANGE}(?![\\d/.]*\\d|\\s*["”%])(\\s*-?\\s*)([a-z]*)`, 'gi');
+        if (mode !== 'times') {
+            rest = rest.replace(others, (m, start, from, separator, to, space, word, offset, whole) => {
+                const before = whole.slice(0, offset) + start;
+                const after = whole.slice(offset + m.length);
+                const unit = UNITS.find(u => u.match.test(word));
+                const isSize = unit && !unit.container && /^\.?[\s-]*(?:cans?|tins?|jars?|pack\w*|bottles?)\b/i.test(after);
+                if (/^0\d/.test(from) || NOT_AN_AMOUNT.test(word) || isSize || /^[^),;]*\b(?:each|apiece|per)\b/i.test(after) || /\b(?:notes?|steps?|type|size|no\.?)\s*$/i.test(before)) return m;
+
+                const added = /(?:\bplus|\band|\+|&)\s*$/i.test(before);
+                const sameThing = /(?:\babout|\bapprox\.?|\bapproximately|\baround|\broughly|\btotal|\bor|~)\s*$/i.test(before) || /^\.?\s*(?:in )?total\b/i.test(after);
+                const listed = mode === 'none' && (unit || (!after && !word && /[:(–x×-]\s*$/i.test(before)) || (!word && /\($/.test(before) && /^\)/.test(after)));
+                if (added || sameThing || listed || (mode === 'measure' && unit)) {
+                    changed = true;
+                    return start + (unit ? scaleAmount(from, to, separator, space, word, factor) : scaleAmount(from, to, separator, '', '', factor) + space + word);
+                }
+                if (unit || mode === 'none') check = true; // "2 chicken breasts (500g)": in total, or each?
+                return m;
+            });
+        }
+
+        if (!changed) return { ...unchanged, check };
+        const text = (prefix + rest).replace(/(?:(\d+) )?\b(\d\/\d)\b(?!\/)/g, (m, whole, f) => {
+            const symbol = Object.keys(FRACTIONS).find(key => FRACTIONS[key] === f);
+            return symbol ? (whole || '') + symbol : m;
+        });
+        return { text, changed, check };
+    }
+
+    const SERVINGS_KEY = 'ivys_servings'; // chosen servings, kept as long as cooking ticks
+
+    // "4-6 people" -> { base: 4, label: 'people', known: true }
+    function parseServings(servings) {
+        const text = (servings || '').replace(/½/g, ' 1/2').replace(/\(.*$/, '').trim();
+        const match = text.match(new RegExp(`(${NUMBER})(?:\\s*(?:-|–|to)\\s*${NUMBER})?`));
+        const base = match ? toNumber(match[1]) : 0;
+        if (!Number.isFinite(base) || base <= 0) return { base: 1, label: '× the recipe', known: false };
+        const label = text.slice(match.index + match[0].length).replace(/^[\s+:,.-]+/, '').trim();
+        return { base, label: label && label.length <= 20 ? label : 'servings', known: true };
+    }
+
+    function readServings() {
+        try {
+            const all = JSON.parse(localStorage.getItem(SERVINGS_KEY) || '{}');
+            return Object.fromEntries(Object.entries(all)
+                .filter(([, entry]) => Date.now() - entry.savedAt < COOKING_PROGRESS_MAX_AGE && entry.value > 0));
+        } catch {
+            return {};
+        }
+    }
+
+    function getChosenServings(recipe) {
+        const entry = readServings()[recipe.id];
+        return entry ? entry.value : parseServings(recipe.servings).base;
+    }
+
+    function setChosenServings(recipe, value) {
+        const all = readServings();
+        if (value === parseServings(recipe.servings).base) delete all[recipe.id];
+        else all[recipe.id] = { value, savedAt: Date.now() };
+        try {
+            localStorage.setItem(SERVINGS_KEY, JSON.stringify(all));
+        } catch (e) {
+            console.warn('Could not remember servings:', e);
+        }
+    }
+
+    // The ingredient lines of a recipe for the chosen number of servings
+    function getScaledLines(recipe) {
+        const factor = getChosenServings(recipe) / parseServings(recipe.servings).base;
+        return toCookingLines(recipe.ingredients).map(line => {
+            const scaled = line.isHeading ? { text: line.text, check: false } : scaleIngredient(line.text, factor);
+            return { ...line, key: line.text, text: scaled.text, note: scaled.check ? `Check this one. The recipe says: ${line.text}` : '' };
+        });
+    }
+
+    function renderIngredientNote(line) {
+        return line.note ? `<small class="ingredient-note">${escapeHtml(line.note)}</small>` : '';
+    }
+
+    function renderViewIngredients() {
+        const recipe = currentViewingRecipe;
+        const { base, label, known } = parseServings(recipe.servings);
+        const chosen = getChosenServings(recipe);
+        const canAdjust = toCookingLines(recipe.ingredients).some(line => scaleIngredient(line.text, 2).changed);
+
+        document.getElementById('servings-adjuster').hidden = !canAdjust;
+        document.getElementById('servings-label').textContent = label;
+        document.getElementById('servings-less').disabled = chosen <= 1;
+        document.getElementById('servings-status').hidden = chosen === base;
+        document.getElementById('servings-original').textContent = known
+            ? `The recipe makes ${recipe.servings.replace(/^(?:serves|makes|yields?)\s*:?\s*/i, '')}. Cooking times and amounts in the steps aren't changed.`
+            : "Cooking times and amounts in the steps aren't changed.";
+        document.getElementById('view-ingredients').innerHTML = getScaledLines(recipe)
+            .map(line => `<li>${escapeHtml(line.text)}${renderIngredientNote(line)}</li>`).join('');
+    }
+
+    function showChosenServings() {
+        const value = getChosenServings(currentViewingRecipe);
+        document.getElementById('servings-input').value = String(Number(value.toFixed(2)));
+    }
+
+    function setupServingsAdjuster() {
+        const input = document.getElementById('servings-input');
+        const change = (value) => {
+            setChosenServings(currentViewingRecipe, value);
+            renderViewIngredients();
+        };
+        const step = (by) => {
+            const chosen = getChosenServings(currentViewingRecipe);
+            change(Math.min(999, Math.max(1, by > 0 ? Math.floor(chosen) + 1 : Math.ceil(chosen) - 1)));
+            showChosenServings();
+        };
+
+        input.addEventListener('input', () => {
+            const text = input.value.trim().replace(',', '.');
+            const value = new RegExp(`^${NUMBER}$`).test(text) ? toNumber(text) : NaN;
+            if (value > 0 && value <= 999) change(value);
+        });
+        input.addEventListener('focus', () => input.select());
+        input.addEventListener('blur', () => { if (currentViewingRecipe) showChosenServings(); });
+        input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+        document.getElementById('servings-less').addEventListener('click', () => step(-1));
+        document.getElementById('servings-more').addEventListener('click', () => step(1));
+        document.getElementById('servings-reset').addEventListener('click', () => {
+            change(parseServings(currentViewingRecipe.servings).base);
+            showChosenServings();
+        });
     }
 
     let shoppingPlanId = null;
@@ -5523,6 +5864,7 @@
         }
 
         // Time filter
+        setupSorting();
         if (elements.btnTimeFilter) {
             elements.btnTimeFilter.addEventListener('click', (e) => {
                 e.stopPropagation();

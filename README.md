@@ -53,6 +53,14 @@ Then open `http://localhost:8000`
 
 Open a recipe and click **Start cooking** for a full-screen view that keeps the screen on, with larger text and ingredients and steps you can tick off. Ticks are kept on that device for 12 hours.
 
+### Changing Servings
+
+Open a recipe and change the number above the ingredients (any amount, such as 2, 10 or 2.5). The ingredients are recalculated, in cooking mode too. The saved recipe, cooking times and amounts written in the steps don't change. If an amount can't be worked out for certain, the original line is shown underneath.
+
+### Sorting
+
+Use the sort button above the recipes: newest, oldest, name or quickest. Recipes without a time come last under quickest.
+
 ### Shopping List
 
 Open a meal plan and click **Shopping list**. Matching ingredients from the week's recipes are added together, and you can tick items off or add your own. The list syncs between devices.
