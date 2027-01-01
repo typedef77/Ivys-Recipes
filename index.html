@@ -518,6 +518,17 @@
                             <button type="button" id="btn-fetch-url" class="btn btn-secondary">Fetch</button>
                         </div>
                         <p class="help-text">Paste a recipe URL and we'll try to extract the details automatically</p>
+                        <details class="paste-import" id="paste-import">
+                            <summary>Fetch not working? Paste the page instead</summary>
+                            <p class="paste-import-message" id="paste-import-message" hidden></p>
+                            <ol>
+                                <li>Open the recipe page <a id="paste-import-link" target="_blank" rel="noopener" hidden>(open it now)</a></li>
+                                <li>Select all and copy (Ctrl/Cmd+A, then Ctrl/Cmd+C)</li>
+                                <li>Paste below and the recipe details fill themselves in</li>
+                            </ol>
+                            <textarea id="paste-import-text" rows="3" aria-label="Pasted recipe page" placeholder="Paste the whole page here..."></textarea>
+                            <button type="button" id="btn-paste-import" class="btn btn-secondary btn-sm">Fill in recipe</button>
+                        </details>
                     </div>
 
                     <div class="divider" id="url-divider">

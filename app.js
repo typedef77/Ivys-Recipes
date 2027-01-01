@@ -738,63 +738,203 @@
     // URL Recipe Extraction
     // ============================================
 
+    // Browsers can't read other sites directly, so "Fetch" goes through public relays.
+    // These are free services that come and go - when they all fail the user is offered
+    // the paste box instead (see showPasteImport), which needs no relay at all.
     const CORS_PROXIES = [
-        (url) => `https://corsproxy.dev/?url=${encodeURIComponent(url)}`,
-        (url) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-        (url) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`
+        { makeUrl: (url) => `https://r.jina.ai/${url}`, headers: { 'X-Return-Format': 'html' } },
+        { makeUrl: (url) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}` },
+        { makeUrl: (url) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}` }
     ];
 
+    function hasRecipeContent(recipe) {
+        return Boolean(recipe && (recipe.ingredients || recipe.instructions));
+    }
+
     async function fetchRecipeFromUrl(url) {
-        let lastError = null;
-        let wasBlocked = false;
-
-        for (const makeProxyUrl of CORS_PROXIES) {
+        for (const proxy of CORS_PROXIES) {
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 15000);
             try {
-                const proxyUrl = makeProxyUrl(url);
-                const controller = new AbortController();
-                const timeout = setTimeout(() => controller.abort(), 15000);
-
-                const response = await fetch(proxyUrl, {
+                const response = await fetch(proxy.makeUrl(url), {
                     signal: controller.signal,
-                    headers: {
-                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-                    }
+                    headers: proxy.headers || {}
                 });
-                clearTimeout(timeout);
-
                 if (!response.ok) {
                     throw new Error(`HTTP ${response.status}`);
                 }
 
-                const html = await response.text();
-                if (!html || html.length < 100) {
-                    throw new Error('Empty response');
-                }
-
-                // Detect Cloudflare / bot-protection challenge pages
-                if (html.includes('cf-browser-verification') || html.includes('cf_chl_') ||
-                    html.includes('Just a moment') || html.includes('Enable JavaScript and cookies') ||
-                    html.includes('challenge-platform')) {
-                    throw new Error('BLOCKED');
-                }
-
-                const recipe = parseRecipeFromHtml(html, url);
-                if (recipe.title) {
+                // A title alone isn't enough: relay error pages, relay homepages and
+                // bot-check pages all have titles. Only accept an actual recipe.
+                const recipe = parseRecipeFromHtml(await response.text(), url);
+                if (recipe.title && hasRecipeContent(recipe)) {
                     return recipe;
                 }
                 throw new Error('No recipe data found');
             } catch (error) {
-                lastError = error;
-                if (error.message === 'BLOCKED') wasBlocked = true;
-                console.warn(`Proxy failed for ${url}:`, error.message);
-                continue;
+                console.warn(`Relay failed for ${url}:`, error.message);
+            } finally {
+                clearTimeout(timeout);
             }
         }
 
-        if (wasBlocked) {
-            throw new Error('This site blocks automated access (e.g. NYT Cooking). Try copying the recipe manually.');
+        throw new Error("Couldn't fetch this page automatically.");
+    }
+
+    // ---- Recipe from pasted page text ----
+
+    const INGREDIENTS_HEADING = /^(?:the\s+|recipe\s+)?ingredients(?:\s+list)?\s*:?$/i;
+    const INSTRUCTIONS_HEADING = /^(?:(?:recipe|cooking)\s+)?(?:instructions|directions|method|preparation|steps)\s*:?$/i;
+    const END_HEADING = /^(?:(?:recipe|cook'?s|private|chef'?s)\s+)?(?:notes?|tips|nutrition(?:al)?(?:\s+(?:facts|information|info|analysis).*)?|ratings?|reviews?|comments?(?:\s*\(\d+\))?|equipment|video|did you make this.*|leave a (?:comment|reply|review).*|(?:you may also like|related recipes|more recipes|similar recipes).*)\s*:?$/i;
+    const PAGE_CLUTTER = /^(?:\d+(?:\/\d+)?x|us customary|metric|cook mode.*|prevent your screen.*|keep screen.*|add to (?:your )?(?:shopping|grocery) list|shopping list|deselect all|select all|print|save|share|pin|rate|email|advertisement|ad|image|step \d+|mark as complete|jump to .*|ingredient substitution guide|(?:yield|serves|servings)\b.*|[▢☐□•*\-–]+)$/i;
+    const QUANTITY_ONLY = /^[\d\s.,\/⁄¼½¾⅓⅔⅛⅜⅝⅞⅙⅚⅕⅖⅗⅘–-]+$/;
+
+    function parseRecipeFromText(text, sourceUrl = '', knownTitle = '') {
+        const lines = text.split(/\r?\n/).map(l => l.replace(/[\u00a0\t ]+/g, ' ').trim()).filter(Boolean);
+
+        // Section of lines after `start`, up to the next heading. Takes the longest match
+        // for the heading, because "Ingredients" often also appears in a jump menu.
+        const findSection = (heading, stops) => {
+            let best = [];
+            lines.forEach((line, i) => {
+                if (!heading.test(line)) return;
+                let end = i + 1;
+                while (end < lines.length && !stops.some(stop => stop.test(lines[end]))) end++;
+                const section = lines.slice(i + 1, end);
+                if (section.length > best.length) best = section;
+            });
+            return best.filter(line => !PAGE_CLUTTER.test(line));
+        };
+
+        const ingredients = [];
+        let pendingQuantity = '';
+        for (const line of findSection(INGREDIENTS_HEADING, [INGREDIENTS_HEADING, INSTRUCTIONS_HEADING, END_HEADING])) {
+            const cleaned = line.replace(/^[▢☐□•*]\s*|^[-–]\s+/, '');
+            // Some sites (e.g. NYT) copy the amount and the ingredient as separate lines
+            if (QUANTITY_ONLY.test(cleaned)) {
+                pendingQuantity = cleaned;
+                continue;
+            }
+            ingredients.push(pendingQuantity ? `${pendingQuantity} ${cleaned}` : cleaned);
+            pendingQuantity = '';
         }
-        throw lastError || new Error('Could not fetch recipe — the site may be unavailable or block imports.');
+
+        const steps = findSection(INSTRUCTIONS_HEADING, [INGREDIENTS_HEADING, INSTRUCTIONS_HEADING, END_HEADING])
+            .map(line => line.replace(/^(?:step\s+)?\d+\s*[.):]\s*|^[▢☐□•*]\s*/i, ''))
+            .filter(line => line && !/^\d+$/.test(line));
+
+        // Number the steps, restarting after sub-headings such as "For the sauce:"
+        let stepNumber = 0;
+        const numberedSteps = steps.map(step => {
+            if (step.length < 60 && step.endsWith(':')) {
+                stepNumber = 0;
+                return step;
+            }
+            stepNumber++;
+            return `${stepNumber}. ${step}`;
+        });
+
+        const flat = lines.join('\n');
+        const findTime = (label) => {
+            const matches = flat.matchAll(new RegExp(
+                `\\b${label}(?:\\s+time\\s*:?|\\s*:)\\s*(?:(\\d+)\\s*(?:hours?|hrs?|h)\\b[\\s,]*(?:(?:hours?|hrs?)\\b\\s*)?)?(?:(\\d+)\\s*(?:minutes?|mins?|m)\\b)?`, 'gi'));
+            const match = [...matches].find(m => m[1] || m[2]);
+            return match ? formatDuration(`PT${match[1] ? match[1] + 'H' : ''}${match[2] ? match[2] + 'M' : ''}`) : '';
+        };
+        const servings = flat.match(/\b(?:serves|servings|yields?)\s*:?\s*(\d[^\n]{0,40})/i) ||
+                         flat.match(/\b(\d+(?:\s*(?:-|–|to)\s*\d+)?)\s+servings\b/i);
+
+        return {
+            title: knownTitle || guessTitle(lines, sourceUrl),
+            image: '',
+            servings: servings ? servings[1].replace(/\s*\b(?:tap|click|hover|adjust)\b.*$/i, '').trim() : '',
+            prepTime: findTime('prep(?:aration)?'),
+            cookTime: findTime('cook(?:ing)?') || findTime('total'),
+            ingredients: ingredients.join('\n'),
+            instructions: numberedSteps.join('\n\n'),
+            notes: '',
+            source: '',
+            url: sourceUrl,
+            tags: []
+        };
+    }
+
+    // Pick the line that best matches the words in the recipe's web address
+    function guessTitle(lines, sourceUrl) {
+        let words = [];
+        try {
+            const slug = new URL(sourceUrl).pathname.split('/').filter(part => /[a-z]/i.test(part)).pop() || '';
+            words = slug.replace(/\.\w+$/, '').toLowerCase().split(/[-_]+/)
+                .filter(word => /[a-z]/.test(word) && word !== 'recipe');
+        } catch { /* no usable URL */ }
+
+        if (words.length === 0) {
+            const firstHeading = lines.findIndex(l => INGREDIENTS_HEADING.test(l));
+            return lines.slice(0, Math.max(firstHeading, 0))
+                .find(l => l.length > 3 && l.length < 100 && !PAGE_CLUTTER.test(l)) || '';
+        }
+
+        let best = '';
+        let bestScore = 0;
+        for (const line of lines) {
+            if (line.length > 120) continue;
+            const lineWords = line.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+            const hits = words.filter(word => lineWords.includes(word)).length;
+            const score = hits / (words.length + lineWords.length - hits);
+            if (score > bestScore) {
+                best = line;
+                bestScore = score;
+            }
+        }
+        return bestScore >= 0.5 ? best : capitalizeTag(words.join(' '));
+    }
+
+    // Accepts copied page text, or page source (HTML) if that's what was pasted
+    function parsePastedRecipe(text, sourceUrl, knownTitle) {
+        if (/<(?:html|script|div|body)\b/i.test(text)) {
+            const recipe = parseRecipeFromHtml(text, sourceUrl);
+            if (hasRecipeContent(recipe)) return recipe;
+        }
+        return parseRecipeFromText(text, sourceUrl, knownTitle);
+    }
+
+    // ---- Recipe sent by the bookmarklet ----
+
+    // Runs on the recipe site, NOT in this app: setupBookmarklet() turns its source into
+    // the bookmark, so it must not use anything defined outside of itself.
+    function clipCurrentPage(appUrl) {
+        const meta = document.querySelector('meta[property="og:image"]');
+        const heading = document.querySelector('h1');
+        const microdata = document.querySelector('[itemtype*="schema.org/Recipe"]');
+        const clip = {
+            url: location.href,
+            title: ((heading && heading.innerText) || document.title).trim(),
+            image: meta ? meta.content : '',
+            jsonLd: Array.from(document.querySelectorAll('script[type="application/ld+json"]'))
+                .map(script => script.textContent)
+                .filter(json => /"Recipe"/.test(json) && json.length < 200000),
+            microdata: microdata && microdata.outerHTML.length < 200000 ? microdata.outerHTML : '',
+            text: document.body.innerText.slice(0, 60000)
+        };
+        if (clip.jsonLd.length) {
+            clip.microdata = '';
+        }
+        window.open(appUrl + '#clip=' + encodeURIComponent(JSON.stringify(clip)), 'ivys_recipes');
+    }
+
+    function parseClip(clip) {
+        const isWebUrl = (value) => /^https?:\/\//i.test(value || '');
+        const url = isWebUrl(clip.url) ? clip.url : '';
+        const html = (clip.jsonLd || []).map(json => `<script type="application/ld+json">${json}</script>`).join('') +
+                     (clip.microdata || '');
+
+        let recipe = parseRecipeFromHtml(html, url);
+        if (!hasRecipeContent(recipe)) {
+            recipe = parseRecipeFromText(clip.text || '', url, clip.title);
+        }
+        recipe.title = recipe.title || clip.title || '';
+        recipe.image = recipe.image || (isWebUrl(clip.image) ? clip.image : '');
+        return recipe;
     }
 
     function parseRecipeFromHtml(html, sourceUrl) {
@@ -1165,6 +1305,11 @@
         recipeForm: document.getElementById('recipe-form'),
         recipeFetchUrl: document.getElementById('recipe-fetch-url'),
         btnFetchUrl: document.getElementById('btn-fetch-url'),
+        pasteImport: document.getElementById('paste-import'),
+        pasteImportMessage: document.getElementById('paste-import-message'),
+        pasteImportLink: document.getElementById('paste-import-link'),
+        pasteImportText: document.getElementById('paste-import-text'),
+        btnPasteImport: document.getElementById('btn-paste-import'),
         modalTitle: document.getElementById('modal-title'),
         imagePreview: document.getElementById('image-preview'),
         btnUploadImage: document.getElementById('btn-upload-image'),
@@ -2089,6 +2234,8 @@
             suggesterSection.hidden = isIvy;
         }
 
+        hidePasteImport();
+
         // Show/hide URL section
         if (showUrl) {
             elements.urlImportSection.hidden = false;
@@ -2286,8 +2433,8 @@
 
     function setupBookmarklet() {
         const appUrl = window.location.href.split('?')[0].split('#')[0];
-        // Use a named window 'ivys_recipes' so the same tab gets reused if already open
-        const bookmarkletCode = `javascript:(function(){window.open('${appUrl}?url='+encodeURIComponent(window.location.href),'ivys_recipes')})()`;
+        // clipCurrentPage uses a named window 'ivys_recipes' so the same tab gets reused if already open
+        const bookmarkletCode = 'javascript:' + encodeURIComponent(`(${clipCurrentPage})(${JSON.stringify(appUrl)})`);
         elements.bookmarkletDrag.href = bookmarkletCode;
     }
 
@@ -2437,6 +2584,80 @@
         }
     }
 
+    function fillRecipeForm(recipe, url) {
+        document.getElementById('recipe-title').value = normalizeTitle(recipe.title) || '';
+        document.getElementById('recipe-image').value = recipe.image || '';
+        document.getElementById('recipe-servings').value = recipe.servings || '';
+        document.getElementById('recipe-prep-time').value = recipe.prepTime || '';
+        document.getElementById('recipe-cook-time').value = recipe.cookTime || '';
+        document.getElementById('recipe-tags').value = cleanTags(recipe.tags || []).join(', ');
+        document.getElementById('recipe-ingredients').value = recipe.ingredients || '';
+        document.getElementById('recipe-instructions').value = recipe.instructions || '';
+        document.getElementById('recipe-source').value = recipe.source || '';
+        document.getElementById('recipe-url').value = recipe.url || url || '';
+
+        if (recipe.image) {
+            elements.imagePreview.style.backgroundImage = `url(${recipe.image})`;
+        }
+        elements.imagePreview.hidden = !recipe.image;
+    }
+
+    function showPasteImport(message = '', url = '') {
+        elements.pasteImportMessage.textContent = message;
+        elements.pasteImportMessage.hidden = !message;
+        const isLink = /^https?:\/\//i.test(url);
+        elements.pasteImportLink.hidden = !isLink;
+        if (isLink) elements.pasteImportLink.href = url;
+        elements.pasteImport.open = true;
+    }
+
+    function hidePasteImport() {
+        elements.pasteImport.open = false;
+        elements.pasteImportMessage.hidden = true;
+        elements.pasteImportLink.hidden = true;
+        elements.pasteImportText.value = '';
+    }
+
+    function handlePasteImport(text, knownTitle = '') {
+        if (!text.trim()) {
+            showToast('Paste the recipe page first');
+            return;
+        }
+
+        const url = elements.recipeFetchUrl.value.trim();
+        const recipe = parsePastedRecipe(text, url, knownTitle);
+        if (!hasRecipeContent(recipe)) {
+            showPasteImport("Couldn't find ingredients or instructions in that text. Make sure you copied the whole page.", url);
+            return;
+        }
+
+        fillRecipeForm(recipe, url);
+        hidePasteImport();
+        showToast('Recipe filled in! Review and save.');
+    }
+
+    // Open the add form with a recipe sent by the bookmarklet
+    function checkClippedRecipe() {
+        if (!window.location.hash.startsWith('#clip=')) return;
+        const data = window.location.hash.slice('#clip='.length);
+        window.history.replaceState({}, '', window.location.pathname);
+
+        try {
+            const recipe = parseClip(JSON.parse(decodeURIComponent(data)));
+            openAddModal(true);
+            elements.recipeFetchUrl.value = recipe.url;
+            fillRecipeForm(recipe, recipe.url);
+            if (hasRecipeContent(recipe)) {
+                showToast('Recipe added to the form! Review and save.');
+            } else {
+                showPasteImport("Couldn't find a recipe on that page.", recipe.url);
+            }
+        } catch (error) {
+            console.error('Could not read clipped recipe:', error);
+            showToast("Couldn't read the recipe from that page");
+        }
+    }
+
     async function handleFetchUrl() {
         const url = elements.recipeFetchUrl.value.trim();
         if (!url) {
@@ -2450,25 +2671,12 @@
         try {
             const recipe = await fetchRecipeFromUrl(url);
 
-            document.getElementById('recipe-title').value = normalizeTitle(recipe.title) || '';
-            document.getElementById('recipe-image').value = recipe.image || '';
-            document.getElementById('recipe-servings').value = recipe.servings || '';
-            document.getElementById('recipe-prep-time').value = recipe.prepTime || '';
-            document.getElementById('recipe-cook-time').value = recipe.cookTime || '';
-            document.getElementById('recipe-tags').value = cleanTags(recipe.tags || []).join(', ');
-            document.getElementById('recipe-ingredients').value = recipe.ingredients || '';
-            document.getElementById('recipe-instructions').value = recipe.instructions || '';
-            document.getElementById('recipe-source').value = recipe.source || '';
-            document.getElementById('recipe-url').value = recipe.url || url;
-
-            if (recipe.image) {
-                elements.imagePreview.style.backgroundImage = `url(${recipe.image})`;
-                elements.imagePreview.hidden = false;
-            }
-
+            fillRecipeForm(recipe, url);
+            hidePasteImport();
             showToast('Recipe fetched! Review and save.');
         } catch (error) {
-            showToast(error.message);
+            document.getElementById('recipe-url').value = url;
+            showPasteImport(`${error.message} Here's the quick way instead:`, url);
         } finally {
             elements.btnFetchUrl.disabled = false;
             elements.btnFetchUrl.textContent = 'Fetch';
@@ -2836,6 +3044,8 @@
         closeModal(elements.modalFailedUrls);
         openAddModal(true);
         elements.recipeFetchUrl.value = url;
+        document.getElementById('recipe-url').value = url;
+        showPasteImport('', url);
     };
 
     // ============================================
@@ -4199,7 +4409,17 @@
             elements.btnProcessPhoto.addEventListener('click', processCookbookPhoto);
         }
 
+        // Paste import: fill the form as soon as something is pasted
+        elements.pasteImportText.addEventListener('paste', (e) => {
+            const html = e.clipboardData?.getData('text/html') || '';
+            const heading = html && new DOMParser().parseFromString(html, 'text/html').querySelector('h1');
+            const title = heading ? heading.textContent.replace(/\s+/g, ' ').trim() : '';
+            setTimeout(() => handlePasteImport(elements.pasteImportText.value, title), 0);
+        });
+        elements.btnPasteImport.addEventListener('click', () => handlePasteImport(elements.pasteImportText.value));
+
         // Bookmarklet
+        window.addEventListener('hashchange', checkClippedRecipe);
         elements.bookmarkletDrag.addEventListener('click', (e) => {
             e.preventDefault();
             showToast('Drag this button to your bookmarks bar!');
@@ -5627,6 +5847,7 @@
         try { setupCollapsibleSections(); } catch (e) { console.error('setupCollapsibleSections error:', e); }
         try { loadViewModePreference(); } catch (e) { console.error('loadViewModePreference error:', e); }
         try { checkUrlParams(); } catch (e) { console.error('checkUrlParams error:', e); }
+        try { checkClippedRecipe(); } catch (e) { console.error('checkClippedRecipe error:', e); }
         try { handleSharedFiles(); } catch (e) { console.error('handleSharedFiles error:', e); }
         try { registerServiceWorker(); } catch (e) { console.error('registerServiceWorker error:', e); }
 

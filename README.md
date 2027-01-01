@@ -44,15 +44,17 @@ Then open `http://localhost:8000`
 1. Click **+ Add Recipe**
 2. Either:
    - Paste a recipe URL and click **Fetch** to auto-extract recipe details
+   - If a site can't be fetched, copy the whole recipe page and paste it under "Paste the page instead" to fill in the details
    - Or enter the recipe details manually
 3. Add tags to help organize (click suggestions or type your own)
 4. Click **Save Recipe**
 
 ### Using the Bookmarklet
 
-1. Click the menu (⋯) > **Get Bookmarklet**
-2. Drag the button to your bookmarks bar
-3. When you find a recipe online, click the bookmark to save it
+1. Drag the **Save Recipe** button at the top of the app to your bookmarks bar
+2. When you find a recipe online, click the bookmark to save it
+
+The bookmark reads the recipe from the page you have open, so it also works on sites that block **Fetch**. Bookmarks added before this worked that way need to be deleted and dragged again.
 
 ### Installing the App
 
