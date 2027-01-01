@@ -50,12 +50,6 @@
     const SUGGESTED_FOLDER_NAME = 'Suggested Recipes';
     const IVY_PASSWORD = 'Ilikeivysrecipes1!';
 
-    // Cloud sync state
-    let cloudRecipes = null;
-    let cloudFolders = null;
-    let cloudMealPlans = null;
-    let lastSyncTime = 0;
-
     // User state
     let isIvy = false;
 
@@ -82,201 +76,273 @@
         return isIvy;
     }
 
-    function getRecipes() {
-        try {
-            // Use cloud data if available, otherwise fall back to local
-            if (cloudRecipes !== null) {
-                return cloudRecipes;
-            }
-            const data = localStorage.getItem(STORAGE_KEY);
-            let recipes = data ? JSON.parse(data) : [];
-            return recipes;
-        } catch (e) {
-            console.error('Error reading recipes:', e);
-            return [];
-        }
+    // ---- Saving and cloud sync ----
+    //
+    // Every change is saved on this device first, then sent to the cloud item by item.
+    // Only the items that changed are sent, and nothing is sent until the cloud copy has
+    // been read, so a failed or slow load can never overwrite the shared collection.
+    // Changes that haven't reached the cloud yet are kept in localStorage and retried.
+
+    const PENDING_PREFIX = 'ivys_pending:';
+    const CLOUD_WAIT_MS = 8000;
+
+    function createCollection(name, storageKey, normalize = (item) => item) {
+        return {
+            name,
+            storageKey,
+            normalize,
+            items: null,     // current list, read from localStorage on first use
+            known: {},       // id -> fingerprint of each item as last saved or received
+            pending: {},     // id -> item still to be sent, or null if it was deleted
+            loaded: false    // true once the cloud copy has been read
+        };
     }
 
-    // Load recipes from Firebase
-    async function loadFromCloud() {
-        if (!useCloud || !database) return false;
+    const collections = {
+        recipes: createCollection('recipes', STORAGE_KEY),
+        folders: createCollection('folders', FOLDERS_KEY),
+        mealPlans: createCollection('mealPlans', MEAL_PLANS_KEY, normalizeMealPlan)
+    };
 
-        try {
-            const recipesRef = database.ref('recipes');
-            const foldersRef = database.ref('folders');
+    let cloudConnected = false;
+    let uploadsInProgress = 0;
 
-            const [recipesSnapshot, foldersSnapshot] = await Promise.all([
-                recipesRef.once('value'),
-                foldersRef.once('value')
-            ]);
+    // Resolves once recipes and folders have arrived, or once we give up waiting for them
+    let cloudSettled = false;
+    let settleCloud;
+    const cloudReady = new Promise(resolve => {
+        settleCloud = () => {
+            cloudSettled = true;
+            resolve();
+        };
+    });
 
-            const recipesData = recipesSnapshot.val();
-            const foldersData = foldersSnapshot.val();
+    // Firebase drops empty values and reorders fields, so ignore both when comparing
+    function canonical(value) {
+        if (value === null || value === undefined) return undefined;
+        if (typeof value !== 'object') return value;
+        if (Array.isArray(value)) {
+            return value.length ? value.map(canonical) : undefined;
+        }
+        const result = {};
+        Object.keys(value).sort().forEach(key => {
+            const child = canonical(value[key]);
+            if (child !== undefined) result[key] = child;
+        });
+        return Object.keys(result).length ? result : undefined;
+    }
 
-            cloudRecipes = recipesData ? Object.values(recipesData) : [];
-            cloudFolders = foldersData ? Object.values(foldersData) : [];
+    function fingerprints(items) {
+        return Object.fromEntries(items.map(item => [item.id, JSON.stringify(canonical(item))]));
+    }
 
-            // Also save to local storage as cache
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudRecipes));
-            localStorage.setItem(FOLDERS_KEY, JSON.stringify(cloudFolders));
-
-            // Load meal plans separately (may fail due to permissions)
+    function getItems(collection) {
+        if (collection.items === null) {
+            collection.items = [];
             try {
-                const mealPlansSnapshot = await database.ref('mealPlans').once('value');
-                const mealPlansData = mealPlansSnapshot.val();
-                cloudMealPlans = mealPlansData ? Object.values(mealPlansData).map(normalizeMealPlan) : [];
-                localStorage.setItem(MEAL_PLANS_KEY, JSON.stringify(cloudMealPlans));
-            } catch (mpError) {
-                console.warn('Could not load meal plans from cloud:', mpError.message);
-                // Use local meal plans as fallback
-                const localMealPlans = localStorage.getItem(MEAL_PLANS_KEY);
-                cloudMealPlans = localMealPlans ? JSON.parse(localMealPlans) : [];
+                const saved = JSON.parse(localStorage.getItem(collection.storageKey) || '[]');
+                collection.items = saved.filter(Boolean).map(collection.normalize);
+            } catch (e) {
+                console.error(`Error reading ${collection.name}:`, e);
             }
+            collection.known = fingerprints(collection.items);
 
-            lastSyncTime = Date.now();
-            console.log('Loaded from cloud:', cloudRecipes.length, 'recipes,', cloudMealPlans.length, 'meal plans');
-            return true;
-        } catch (e) {
-            console.error('Error loading from cloud:', e);
-            // Initialize to empty arrays to prevent null errors
-            cloudRecipes = cloudRecipes || [];
-            cloudFolders = cloudFolders || [];
-            cloudMealPlans = cloudMealPlans || [];
-            return false;
-        }
-    }
-
-    // Save recipes to Firebase
-    async function saveToCloud(recipes) {
-        if (!useCloud || !database) return false;
-
-        try {
-            updateCloudSyncStatus('syncing');
-            const recipesRef = database.ref('recipes');
-            // Convert array to object with IDs as keys
-            const recipesObj = {};
-            recipes.forEach(r => {
-                recipesObj[r.id] = r;
-            });
-            await recipesRef.set(recipesObj);
-            cloudRecipes = recipes;
-            updateCloudSyncStatus('synced');
-            return true;
-        } catch (e) {
-            console.error('Error saving to cloud:', e);
-            updateCloudSyncStatus('offline');
-            return false;
-        }
-    }
-
-    // Save folders to Firebase
-    async function saveFoldersToCloud(folders) {
-        if (!useCloud || !database) return false;
-
-        try {
-            const foldersRef = database.ref('folders');
-            const foldersObj = {};
-            folders.forEach(f => {
-                foldersObj[f.id] = f;
-            });
-            await foldersRef.set(foldersObj);
-            cloudFolders = folders;
-            return true;
-        } catch (e) {
-            console.error('Error saving folders to cloud:', e);
-            return false;
-        }
-    }
-
-    // Force sync all local data to cloud
-    async function syncLocalToCloud() {
-        if (!useCloud || !database) {
-            console.warn('Cloud sync not available');
-            showToast('Cloud sync not available');
-            return false;
-        }
-
-        try {
-            console.log('Starting sync of local data to cloud...');
-            showToast('Syncing to cloud...');
-
-            // Get local data
-            const localRecipesData = localStorage.getItem(STORAGE_KEY);
-            const localFoldersData = localStorage.getItem(FOLDERS_KEY);
-            const localMealPlansData = localStorage.getItem(MEAL_PLANS_KEY);
-
-            const localRecipes = localRecipesData ? JSON.parse(localRecipesData) : [];
-            const localFolders = localFoldersData ? JSON.parse(localFoldersData) : [];
-            const localMealPlans = localMealPlansData ? JSON.parse(localMealPlansData) : [];
-
-            // Upload to cloud
-            const recipesSuccess = await saveToCloud(localRecipes);
-            const foldersSuccess = await saveFoldersToCloud(localFolders);
-
-            // Sync meal plans to cloud
-            let mealPlansSuccess = true;
-            if (localMealPlans.length > 0) {
+            const prefix = `${PENDING_PREFIX}${collection.name}:`;
+            Object.keys(localStorage).filter(key => key.startsWith(prefix)).forEach(key => {
                 try {
-                    const mealPlansObj = {};
-                    localMealPlans.forEach(mp => { mealPlansObj[mp.id] = mp; });
-                    await database.ref('mealPlans').set(mealPlansObj);
+                    collection.pending[key.slice(prefix.length)] = JSON.parse(localStorage.getItem(key));
                 } catch (e) {
-                    console.error('Error syncing meal plans to cloud:', e);
-                    mealPlansSuccess = false;
+                    console.error('Skipping unreadable pending change:', key, e);
                 }
-            }
+            });
+        }
+        return collection.items;
+    }
 
-            if (recipesSuccess && foldersSuccess && mealPlansSuccess) {
-                console.log(`Successfully synced ${localRecipes.length} recipes, ${localFolders.length} folders, and ${localMealPlans.length} meal plans to cloud`);
-                showToast(`Synced to cloud!`);
-                return true;
-            } else {
-                throw new Error('Failed to sync some data');
-            }
+    function setPending(collection, id, item) {
+        collection.pending[id] = item === null ? null : JSON.parse(JSON.stringify(item));
+        try {
+            localStorage.setItem(`${PENDING_PREFIX}${collection.name}:${id}`, JSON.stringify(item));
         } catch (e) {
-            console.error('Error syncing local data to cloud:', e);
-            showToast('Error syncing to cloud');
+            console.warn('Storage full - change is only queued until this page closes');
+        }
+    }
+
+    function clearPending(collection, id) {
+        delete collection.pending[id];
+        localStorage.removeItem(`${PENDING_PREFIX}${collection.name}:${id}`);
+    }
+
+    function cacheItems(collection) {
+        try {
+            localStorage.setItem(collection.storageKey, JSON.stringify(collection.items));
+            return true;
+        } catch (e) {
+            console.warn(`Could not store ${collection.name} on this device:`, e);
             return false;
         }
     }
 
-    // Listen for real-time updates from Firebase
-    function setupCloudListeners() {
-        if (!useCloud || !database) return;
-
-        database.ref('recipes').on('value', (snapshot) => {
-            const data = snapshot.val();
-            cloudRecipes = data ? Object.values(data) : [];
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudRecipes));
-            // Update sync status
-            updateCloudSyncStatus('synced');
-            // Only re-render if not during our own save
-            if (Date.now() - lastSyncTime > 1000) {
-                renderRecipes();
-                renderTagsFilter();
-            }
+    // Save a list on this device and queue whatever changed for the cloud.
+    // Returns false if it could neither be stored here nor be sent.
+    function storeItems(collection, items) {
+        getItems(collection); // make sure we know what we're comparing against
+        const latest = fingerprints(items);
+        items.forEach(item => {
+            if (collection.known[item.id] !== latest[item.id]) setPending(collection, item.id, item);
+        });
+        Object.keys(collection.known).forEach(id => {
+            if (!(id in latest)) setPending(collection, id, null);
         });
 
-        database.ref('folders').on('value', (snapshot) => {
-            const data = snapshot.val();
-            cloudFolders = data ? Object.values(data) : [];
-            localStorage.setItem(FOLDERS_KEY, JSON.stringify(cloudFolders));
-            if (Date.now() - lastSyncTime > 1000) {
-                renderFolders();
-            }
+        collection.items = [...items];
+        collection.known = latest;
+        return cacheItems(collection) || (collection.loaded && cloudConnected);
+    }
+
+    // Send queued changes. Resolves to true once the cloud has accepted them.
+    async function pushPending(collection) {
+        if (!useCloud || !collection.loaded) {
+            refreshCloudStatus();
+            return false;
+        }
+
+        const batch = { ...collection.pending };
+        const ids = Object.keys(batch);
+        if (ids.length === 0) return true;
+
+        const ref = database.ref(collection.name);
+        const send = async (changes) => {
+            await ref.update(changes);
+            Object.keys(changes).forEach(id => {
+                // Leave it queued if it was changed again in the meantime
+                if (collection.pending[id] === changes[id]) clearPending(collection, id);
+            });
+        };
+
+        uploadsInProgress++;
+        refreshCloudStatus();
+        const upload = send(batch)
+            .catch(error => {
+                if (ids.length === 1) throw error;
+                // One bad item makes the cloud refuse the whole batch, so try them one by one
+                return Promise.all(ids.map(id => send({ [id]: batch[id] })));
+            })
+            .then(() => true, error => {
+                console.error(`Error saving ${collection.name} to cloud:`, error);
+                return false;
+            })
+            .finally(() => {
+                uploadsInProgress--;
+                refreshCloudStatus();
+            });
+
+        // When offline, Firebase sends the change after reconnecting; don't wait for that
+        if (!cloudConnected) return false;
+        return Promise.race([
+            upload,
+            new Promise(resolve => setTimeout(() => resolve(false), CLOUD_WAIT_MS))
+        ]);
+    }
+
+    function receiveFromCloud(collection, data) {
+        const before = getItems(collection);
+        const firstLoad = !collection.loaded;
+        const cloudItems = Object.entries(data || {})
+            .filter(([, item]) => item)
+            .map(([key, item]) => ({ ...item, id: item.id || key }));
+
+        // An empty cloud while this device has recipes means the cloud copy was lost or
+        // never filled: restore it rather than wiping this device too
+        if (firstLoad && collection === collections.recipes && cloudItems.length === 0) {
+            before.filter(item => !(item.id in collection.pending))
+                .forEach(item => setPending(collection, item.id, item));
+        }
+
+        // Changes that haven't been sent yet win over what the cloud has
+        const merged = new Map(cloudItems.map(item => [item.id, item]));
+        Object.entries(collection.pending).forEach(([id, item]) => {
+            if (item === null) merged.delete(id);
+            else merged.set(id, item);
         });
 
-        database.ref('mealPlans').on('value', (snapshot) => {
-            const data = snapshot.val();
-            cloudMealPlans = data ? Object.values(data).map(normalizeMealPlan) : [];
-            localStorage.setItem(MEAL_PLANS_KEY, JSON.stringify(cloudMealPlans));
-            if (Date.now() - lastSyncTime > 1000) {
-                renderMealPlans();
+        const previous = collection.known;
+        collection.items = Array.from(merged.values()).map(collection.normalize);
+        collection.known = fingerprints(collection.items);
+        collection.loaded = true;
+        cacheItems(collection);
+
+        const ids = Object.keys(collection.known);
+        const changed = ids.length !== Object.keys(previous).length ||
+                        ids.some(id => collection.known[id] !== previous[id]);
+
+        if (firstLoad) pushPending(collection);
+        if (collections.recipes.loaded && collections.folders.loaded) settleCloud();
+        refreshCloudStatus();
+        if (changed || firstLoad) renderAll();
+    }
+
+    function startCloudSync() {
+        database.ref('.info/connected').on('value', (snapshot) => {
+            cloudConnected = snapshot.val() === true;
+            refreshCloudStatus();
+        });
+
+        Object.values(collections).forEach(collection => {
+            database.ref(collection.name).on('value',
+                (snapshot) => receiveFromCloud(collection, snapshot.val()),
+                (error) => {
+                    console.error(`Error loading ${collection.name} from cloud:`, error);
+                    collection.loaded = false;
+                    if (collection !== collections.mealPlans) giveUpWaiting();
+                });
+        });
+
+        setTimeout(giveUpWaiting, CLOUD_WAIT_MS);
+    }
+
+    function giveUpWaiting() {
+        if (cloudSettled) return;
+        settleCloud();
+        refreshCloudStatus();
+        renderAll();
+        showToast("Can't reach the cloud. Showing what's saved on this device.");
+    }
+
+    // Used by the sync buttons
+    async function syncLocalToCloud() {
+        const results = await Promise.all(Object.values(collections).map(pushPending));
+        showToast(results.every(Boolean)
+            ? 'Everything is synced!'
+            : "Can't reach the cloud. Changes are saved on this device for now.");
+    }
+
+    function renderAll() {
+        [renderRecipes, renderTagsFilter, renderFolders, renderMealPlans].forEach(render => {
+            try {
+                render();
+            } catch (e) {
+                console.error(`${render.name} error:`, e);
             }
         });
+    }
+
+    function getRecipes() {
+        return getItems(collections.recipes);
     }
 
     // Cloud sync status management
+    function refreshCloudStatus() {
+        const all = Object.values(collections);
+        if (!useCloud || !cloudConnected || !collections.recipes.loaded) {
+            updateCloudSyncStatus('offline');
+        } else if (uploadsInProgress > 0) {
+            updateCloudSyncStatus('syncing');
+        } else {
+            updateCloudSyncStatus(all.some(c => Object.keys(c.pending).length > 0) ? 'offline' : 'synced');
+        }
+    }
+
     function updateCloudSyncStatus(status) {
         if (!elements.btnCloudSync) return;
 
@@ -286,7 +352,7 @@
         const tooltips = {
             synced: 'Cloud sync active - recipes synced',
             syncing: 'Syncing recipes to cloud...',
-            offline: 'Cloud sync offline - using local storage'
+            offline: 'Not synced - changes are saved on this device for now'
         };
 
         elements.btnCloudSync.title = tooltips[status] || '';
@@ -296,20 +362,9 @@
     function initCloudSyncButton() {
         if (!elements.btnCloudSync) return;
 
-        if (useCloud) {
-            elements.btnCloudSync.hidden = false;
-            updateCloudSyncStatus('synced');
-
-            // Add click handler for manual sync
-            elements.btnCloudSync.addEventListener('click', async () => {
-                updateCloudSyncStatus('syncing');
-                await syncLocalToCloud();
-                updateCloudSyncStatus('synced');
-            });
-        } else {
-            elements.btnCloudSync.hidden = false;
-            updateCloudSyncStatus('offline');
-        }
+        elements.btnCloudSync.hidden = false;
+        refreshCloudStatus();
+        elements.btnCloudSync.addEventListener('click', syncLocalToCloud);
     }
 
     function cleanTags(tags) {
@@ -332,30 +387,12 @@
     }
 
     function getFolders() {
-        try {
-            // Use cloud data if available
-            if (cloudFolders !== null) {
-                return cloudFolders;
-            }
-            const data = localStorage.getItem(FOLDERS_KEY);
-            return data ? JSON.parse(data) : [];
-        } catch (e) {
-            console.error('Error reading folders:', e);
-            return [];
-        }
+        return getItems(collections.folders);
     }
 
     async function saveFolders(folders) {
-        try {
-            localStorage.setItem(FOLDERS_KEY, JSON.stringify(folders));
-            // Also save to cloud and wait for completion
-            const cloudSaveSuccess = await saveFoldersToCloud(folders);
-            if (!cloudSaveSuccess && useCloud) {
-                console.warn('Cloud save failed for folders, data only saved locally');
-            }
-        } catch (e) {
-            console.error('Error saving folders:', e);
-        }
+        storeItems(collections.folders, folders);
+        await pushPending(collections.folders);
     }
 
     function addFolder(name, isSystem = false) {
@@ -427,35 +464,12 @@
     }
 
     function getMealPlans() {
-        try {
-            if (cloudMealPlans !== null) {
-                return cloudMealPlans;
-            }
-            const data = localStorage.getItem(MEAL_PLANS_KEY);
-            return data ? JSON.parse(data).map(normalizeMealPlan) : [];
-        } catch (e) {
-            console.error('Error reading meal plans:', e);
-            return [];
-        }
+        return getItems(collections.mealPlans);
     }
 
     async function saveMealPlans(mealPlans) {
-        try {
-            localStorage.setItem(MEAL_PLANS_KEY, JSON.stringify(mealPlans));
-            cloudMealPlans = [...mealPlans];
-            // Save to cloud if available
-            if (useCloud && database) {
-                try {
-                    const mealPlansObj = {};
-                    mealPlans.forEach(mp => { mealPlansObj[mp.id] = mp; });
-                    await database.ref('mealPlans').set(mealPlansObj);
-                } catch (e) {
-                    console.warn('Cloud save failed for meal plans');
-                }
-            }
-        } catch (e) {
-            console.error('Error saving meal plans:', e);
-        }
+        storeItems(collections.mealPlans, mealPlans);
+        await pushPending(collections.mealPlans);
     }
 
     async function addMealPlan(name) {
@@ -597,25 +611,15 @@
     }
 
     async function saveRecipes(recipes, successMessage = null) {
-        try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(recipes));
-            // Update local cache immediately so getRecipes returns correct data
-            // This ensures the UI reflects changes even if cloud sync is slow/fails
-            cloudRecipes = [...recipes];
-            // Also save to cloud and wait for completion
-            lastSyncTime = Date.now();
-            const cloudSaveSuccess = await saveToCloud(recipes);
-            if (cloudSaveSuccess && successMessage) {
-                showToast(successMessage + ' and synced to cloud!');
-            } else if (!cloudSaveSuccess && useCloud) {
-                console.warn('Cloud save failed, data only saved locally');
-                showToast(successMessage ? successMessage + ' (saved locally only)' : 'Warning: Changes saved locally only');
-            } else if (successMessage) {
-                showToast(successMessage);
-            }
-        } catch (e) {
-            console.error('Error saving recipes:', e);
-            showToast('Error saving recipes');
+        if (!storeItems(collections.recipes, recipes)) {
+            showToast('Storage full! Try removing some recipes or using smaller images.');
+            return;
+        }
+        const synced = await pushPending(collections.recipes);
+        if (synced) {
+            if (successMessage) showToast(successMessage + ' and synced to cloud!');
+        } else {
+            showToast((successMessage || 'Saved') + ' (on this device for now)');
         }
     }
 
@@ -628,49 +632,22 @@
     // ============================================
 
     function addRecipe(recipe, showSyncToast = true) {
-        try {
-            const recipes = getRecipes();
-            recipe.id = generateId();
-            recipe.createdAt = new Date().toISOString();
-            recipe.updatedAt = recipe.createdAt;
-            recipes.unshift(recipe);
+        recipe.id = generateId();
+        recipe.createdAt = new Date().toISOString();
+        recipe.updatedAt = recipe.createdAt;
 
-            // Try to save - this may fail if localStorage is full
-            const saveResult = saveRecipesWithCheck(recipes, showSyncToast);
-            if (!saveResult) {
-                return null;
-            }
-            return recipe;
-        } catch (e) {
-            console.error('Error adding recipe:', e);
+        const existing = getRecipes();
+        if (!storeItems(collections.recipes, [recipe, ...existing])) {
+            storeItems(collections.recipes, existing);
             return null;
         }
-    }
 
-    function saveRecipesWithCheck(recipes, showSyncToast = false) {
-        try {
-            const data = JSON.stringify(recipes);
-            localStorage.setItem(STORAGE_KEY, data);
-            // Also sync to cloud after successful local save
-            lastSyncTime = Date.now();
-            saveToCloud(recipes).then(success => {
-                if (success && showSyncToast) {
-                    showToast('Recipe added and synced to cloud!');
-                } else if (!success && useCloud) {
-                    console.warn('Cloud sync failed after adding recipe');
-                    if (showSyncToast) {
-                        showToast('Recipe added locally (cloud sync failed)');
-                    }
-                }
-            });
-            return true;
-        } catch (e) {
-            console.error('Error saving recipes:', e);
-            if (e.name === 'QuotaExceededError' || e.code === 22) {
-                showToast('Storage full! Try removing some recipes or using smaller images.');
+        pushPending(collections.recipes).then(synced => {
+            if (showSyncToast) {
+                showToast(synced ? 'Recipe added and synced to cloud!' : 'Recipe added (on this device for now)');
             }
-            return false;
-        }
+        });
+        return recipe;
     }
 
     function updateRecipe(id, updates) {
@@ -1637,7 +1614,11 @@
         elements.recipeGrid.classList.toggle('bulk-select-mode', bulkSelectMode);
 
         if (recipes.length === 0) {
-            elements.emptyState.hidden = false;
+            if (useCloud && !cloudSettled) {
+                elements.recipeGrid.innerHTML = '<div class="loading-indicator">Loading recipes...</div>';
+            } else {
+                elements.emptyState.hidden = false;
+            }
             return;
         }
 
@@ -2499,6 +2480,7 @@
             recipe.isSuggestion = true;
 
             // Add to suggested recipes folder
+            await cloudReady; // so we don't create a second folder before the first has loaded
             const suggestedFolder = getOrCreateSuggestedFolder();
             recipe.folders = [suggestedFolder.id];
         } else if (isIvy) {
@@ -2963,12 +2945,11 @@
                     recipe.id = generateId();
                     recipe.createdAt = new Date().toISOString();
                     recipe.updatedAt = recipe.createdAt;
-                    existing.unshift(recipe);
                     existingTitles.add(recipe.title.toLowerCase());
                     successCount++;
                     successEl.textContent = `${successCount} added`;
                     statusEl.textContent = `Added: ${recipe.title.substring(0, 30)}${recipe.title.length > 30 ? '...' : ''}`;
-                    saveRecipes(existing);
+                    saveRecipes([recipe, ...getRecipes()]);
                 } else if (recipe.title) {
                     skippedCount++;
                     statusEl.textContent = `Skipped duplicate: ${recipe.title.substring(0, 25)}...`;
@@ -3188,9 +3169,9 @@
 
         // Open specific recipe in full-page mode
         if (recipeId) {
-            setTimeout(() => {
-                openRecipeFullPage(recipeId);
-            }, 100);
+            // A shared link may point to a recipe this device hasn't downloaded yet
+            const ready = getRecipeById(recipeId) ? Promise.resolve() : cloudReady;
+            ready.then(() => setTimeout(() => openRecipeFullPage(recipeId), 100));
             return;
         }
 
@@ -5786,7 +5767,7 @@
     // Initialize
     // ============================================
 
-    async function init() {
+    function init() {
         // Check auth status first
         const hasAuthed = checkAuth();
 
@@ -5798,49 +5779,26 @@
             console.error('Firebase init error:', e);
         }
 
-        // Show loading indicator
-        if (elements.recipeGrid) {
-            elements.recipeGrid.innerHTML = '<div class="loading-indicator">Loading recipes...</div>';
-        }
-
-        // Try to load from cloud first (wrapped in try-catch to ensure app still works if cloud fails)
-        try {
-            if (firebaseInitialized) {
-                await loadFromCloud();
-                setupCloudListeners();
-                initCloudSyncButton();
-
-                // Check if we need to sync local data to cloud
-                const localRecipesData = localStorage.getItem(STORAGE_KEY);
-                const localRecipes = localRecipesData ? JSON.parse(localRecipesData) : [];
-
-                // If cloud is empty but we have local recipes, sync them to cloud
-                if (cloudRecipes && cloudRecipes.length === 0 && localRecipes.length > 0) {
-                    console.log('Cloud is empty but found local recipes. Syncing to cloud...');
-                    await syncLocalToCloud();
-                    await loadFromCloud();
-                }
-            } else {
-                initCloudSyncButton();
-            }
-        } catch (e) {
-            console.error('Error during cloud initialization:', e);
-            cloudRecipes = cloudRecipes || [];
-            cloudFolders = cloudFolders || [];
-            cloudMealPlans = cloudMealPlans || [];
-        }
-
-        // Render UI - wrap each in try-catch so one failure doesn't break everything
-        try { renderRecipes(); } catch (e) { console.error('renderRecipes error:', e); }
-        try { renderTagsFilter(); } catch (e) { console.error('renderTagsFilter error:', e); }
-        try { renderFolders(); } catch (e) { console.error('renderFolders error:', e); }
-        try { renderMealPlans(); } catch (e) { console.error('renderMealPlans error:', e); }
+        // Show what's saved on this device straight away; the cloud copy is merged in when it arrives
+        renderAll();
 
         // CRITICAL: Always set up event listeners
         try {
             setupEventListeners();
         } catch (e) {
             console.error('CRITICAL: setupEventListeners error:', e);
+        }
+
+        try {
+            initCloudSyncButton();
+            if (firebaseInitialized) {
+                startCloudSync();
+            } else {
+                settleCloud();
+            }
+        } catch (e) {
+            console.error('Error starting cloud sync:', e);
+            giveUpWaiting();
         }
 
         try { setupBookmarklet(); } catch (e) { console.error('setupBookmarklet error:', e); }
