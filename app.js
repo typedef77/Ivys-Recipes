@@ -5743,6 +5743,15 @@
 
     function registerServiceWorker() {
         if ('serviceWorker' in navigator) {
+            // A new version has taken over: reload to use it, unless that would interrupt something
+            const isUpdate = Boolean(navigator.serviceWorker.controller);
+            let reloading = false;
+            navigator.serviceWorker.addEventListener('controllerchange', () => {
+                if (!isUpdate || reloading || document.querySelector('.modal:not([hidden]), dialog[open]')) return;
+                reloading = true;
+                window.location.reload();
+            });
+
             window.addEventListener('load', () => {
                 navigator.serviceWorker.register('sw.js')
                     .then(registration => {
@@ -5755,20 +5764,6 @@
                         setInterval(() => {
                             registration.update();
                         }, 5 * 60 * 1000);
-
-                        // Handle updates - when new SW is waiting, activate it
-                        registration.addEventListener('updatefound', () => {
-                            const newWorker = registration.installing;
-                            if (newWorker) {
-                                newWorker.addEventListener('statechange', () => {
-                                    if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
-                                        // New version available, reload to get it
-                                        console.log('New version available, reloading...');
-                                        window.location.reload();
-                                    }
-                                });
-                            }
-                        });
                     })
                     .catch(error => {
                         console.log('SW registration failed:', error);
@@ -6278,16 +6273,6 @@
                         openPhotoImportModal();
                         showToast(`${files.length} photo(s) received! Add recipe details.`);
                     }
-                }
-                // Handle content updates - reload on next user interaction or after short delay
-                if (event.data && event.data.type === 'CONTENT_UPDATED') {
-                    console.log('New content available');
-                    // Auto-reload after a short delay if user is not actively doing something
-                    setTimeout(() => {
-                        if (!document.querySelector('.modal:not([hidden])')) {
-                            window.location.reload();
-                        }
-                    }, 2000);
                 }
             });
         }
