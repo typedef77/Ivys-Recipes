@@ -22,7 +22,6 @@
     // Initialize Firebase
     let firebaseApp = null;
     let database = null;
-    let storage = null;
     let useCloud = false;
 
     function initFirebase() {
@@ -30,7 +29,6 @@
             if (typeof firebase !== 'undefined') {
                 firebaseApp = firebase.initializeApp(firebaseConfig);
                 database = firebase.database();
-                storage = firebase.storage();
                 useCloud = true;
                 console.log('Firebase initialized successfully');
                 return true;
@@ -686,32 +684,10 @@
         return null;
     }
 
-    async function deleteRecipeById(id) {
-        const recipes = getRecipes();
-        const recipe = recipes.find(r => r.id === id);
-
-        // Delete photos from Firebase Storage if available
-        if (recipe && useCloud && storage) {
-            // Delete cover image
-            if (recipe.image && !recipe.image.startsWith('data:')) {
-                await deletePhotoFromStorage(recipe.image);
-            }
-
-            // Delete recipe photos
-            if (recipe.photos && Array.isArray(recipe.photos)) {
-                for (const photo of recipe.photos) {
-                    if (photo.dataUrl && !photo.dataUrl.startsWith('data:')) {
-                        await deletePhotoFromStorage(photo.dataUrl);
-                    }
-                    if (photo.storageUrl && !photo.storageUrl.startsWith('data:')) {
-                        await deletePhotoFromStorage(photo.storageUrl);
-                    }
-                }
-            }
-        }
-
-        const filtered = recipes.filter(r => r.id !== id);
-        await saveRecipes(filtered, 'Recipe deleted');
+    // The recipe is gone from getRecipes() as soon as this is called; the returned
+    // promise resolves once the cloud save has finished.
+    function deleteRecipeById(id) {
+        return saveRecipes(getRecipes().filter(r => r.id !== id), 'Recipe deleted');
     }
 
     function getRecipeById(id) {
@@ -1891,7 +1867,7 @@
         } else if (action === 'delete') {
             closeAllCardMenus();
             if (confirm('Are you sure you want to delete this recipe?')) {
-                await deleteRecipeById(recipeId);
+                deleteRecipeById(recipeId);
                 renderRecipes();
                 renderTagsFilter();
                 renderFolders();
@@ -4783,7 +4759,7 @@
             if (currentViewingRecipe && confirm('Delete this recipe?')) {
                 const recipeId = currentViewingRecipe.id;
                 closeModal(elements.modalView);
-                await deleteRecipeById(recipeId);
+                deleteRecipeById(recipeId);
                 renderRecipes();
                 renderTagsFilter();
                 renderFolders();
