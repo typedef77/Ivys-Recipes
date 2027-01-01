@@ -1284,6 +1284,10 @@
         viewIngredientsSection: document.getElementById('view-ingredients-section'),
         viewInstructionsSection: document.getElementById('view-instructions-section'),
         // Lightbox
+        // Cooking mode
+        cookingMode: document.getElementById('cooking-mode'),
+        cookingIngredients: document.getElementById('cooking-ingredients'),
+        cookingSteps: document.getElementById('cooking-steps'),
         photoLightbox: document.getElementById('photo-lightbox'),
         lightboxImage: document.getElementById('lightbox-image'),
         lightboxPrev: document.getElementById('lightbox-prev'),
@@ -2371,6 +2375,8 @@
             elements.viewInstructionsSection.hidden = true;
         }
 
+        document.getElementById('btn-start-cooking').hidden = !canCook(recipe);
+
         const notesSection = document.getElementById('view-notes-section');
         if (recipe.notes) {
             document.getElementById('view-notes').textContent = recipe.notes;
@@ -2420,6 +2426,239 @@
         if (focusable.length) {
             focusable[0].focus();
         }
+    }
+
+    // ============================================
+    // Cooking Mode
+    // ============================================
+
+    const COOKING_PROGRESS_KEY = 'ivys_cooking_progress';
+    const COOKING_SIZE_KEY = 'ivys_cooking_text_size';
+    const COOKING_NOW_KEY = 'ivys_cooking_now'; // sessionStorage: reopens cooking mode after a reload
+    const COOKING_PROGRESS_MAX_AGE = 12 * 60 * 60 * 1000; // after this, start fresh
+
+    let cookingRecipeId = null;
+    let cookingWakeLock = null;
+
+    // One entry per line; short lines ending in ":" are sub-headings
+    function toCookingLines(text) {
+        return (text || '').split(/\r?\n/)
+            .map(line => line.trim())
+            .filter(Boolean)
+            .map(line => ({ text: line, isHeading: line.length < 60 && line.endsWith(':') }));
+    }
+
+    function toCookingSteps(instructions) {
+        let text = (instructions || '').trim();
+        // Some sites give all the steps as one block of text
+        if (!text.includes('\n')) {
+            text = text.replace(/\s+(?=\d{1,2}[.)]\s+[A-Z])/g, '\n');
+            if (!text.includes('\n') && text.length > 200) {
+                text = text.replace(/([.!?])\s+(?=[A-Z])/g, '$1\n');
+            }
+        }
+        return toCookingLines(text)
+            .map(line => ({
+                text: line.text.replace(/^(?:step\s+)?\d+\s*[.):]\s*/i, '').replace(/:+$/, ':'),
+                isHeading: line.isHeading
+            }))
+            .filter(line => line.text && !/^(?:step\s+)?\d+$/i.test(line.text));
+    }
+
+    function readCookingProgress() {
+        try {
+            const all = JSON.parse(localStorage.getItem(COOKING_PROGRESS_KEY) || '{}');
+            return Object.fromEntries(Object.entries(all)
+                .filter(([, progress]) => Date.now() - progress.savedAt < COOKING_PROGRESS_MAX_AGE));
+        } catch {
+            return {};
+        }
+    }
+
+    function saveCookingProgress() {
+        const done = Array.from(elements.cookingMode.querySelectorAll('input:checked')).map(input => input.value);
+        const all = readCookingProgress();
+        if (done.length > 0) {
+            all[cookingRecipeId] = { savedAt: Date.now(), done };
+        } else {
+            delete all[cookingRecipeId];
+        }
+        try {
+            localStorage.setItem(COOKING_PROGRESS_KEY, JSON.stringify(all));
+        } catch (e) {
+            console.warn('Could not save cooking progress:', e);
+        }
+    }
+
+    function renderCookingList(container, kind, lines, done) {
+        let number = 0;
+        container.innerHTML = lines.map(line => {
+            if (line.isHeading) {
+                number = 0;
+                return `<h4>${escapeHtml(line.text.replace(/:$/, ''))}</h4>`;
+            }
+            number++;
+            return `
+                <label class="cooking-item">
+                    <input type="checkbox">
+                    <span>${kind === 'step' ? `<b>${number}.</b> ` : ''}${escapeHtml(line.text)}</span>
+                </label>`;
+        }).join('');
+
+        // The text is part of the value so ticks don't move to other lines if the recipe is edited
+        const items = lines.filter(line => !line.isHeading);
+        container.querySelectorAll('input').forEach((input, i) => {
+            input.value = `${kind}:${i}:${items[i].text}`;
+            input.checked = done.includes(input.value);
+        });
+    }
+
+    function updateCookingProgress() {
+        const counts = (container) => {
+            const inputs = Array.from(container.querySelectorAll('input'));
+            return inputs.length ? `${inputs.filter(input => input.checked).length}/${inputs.length}` : '';
+        };
+        document.getElementById('cooking-ingredients-count').textContent = counts(elements.cookingIngredients);
+        document.getElementById('cooking-steps-count').textContent = counts(elements.cookingSteps);
+
+        elements.cookingSteps.querySelectorAll('.current').forEach(item => item.classList.remove('current'));
+        const next = elements.cookingSteps.querySelector('input:not(:checked)');
+        if (next) next.closest('.cooking-item').classList.add('current');
+        return next;
+    }
+
+    function setCookingTextSize(size) {
+        const level = Math.min(3, Math.max(0, size));
+        elements.cookingMode.dataset.textSize = level;
+        document.getElementById('cooking-text-smaller').disabled = level === 0;
+        document.getElementById('cooking-text-larger').disabled = level === 3;
+        try {
+            localStorage.setItem(COOKING_SIZE_KEY, String(level));
+        } catch { /* the size just won't be remembered */ }
+    }
+
+    // On small screens only one of the two lists is shown at a time
+    function showCookingTab(tab) {
+        elements.cookingMode.dataset.tab = tab;
+        elements.cookingMode.querySelectorAll('[data-cooking-tab]').forEach(btn => {
+            btn.setAttribute('aria-pressed', String(btn.dataset.cookingTab === tab));
+        });
+    }
+
+    async function keepScreenOn() {
+        const status = document.getElementById('cooking-screen-status');
+        if (cookingWakeLock && !cookingWakeLock.released) return;
+        try {
+            const lock = await navigator.wakeLock.request('screen');
+            // Closed while waiting, or an overlapping request got there first
+            if (!elements.cookingMode.open || (cookingWakeLock && !cookingWakeLock.released)) {
+                lock.release();
+                return;
+            }
+            cookingWakeLock = lock;
+            status.textContent = 'Your screen will stay on';
+        } catch {
+            status.textContent = "This device won't let the app keep the screen on";
+        }
+    }
+
+    function canCook(recipe) {
+        return Boolean(recipe.ingredients || recipe.instructions || (recipe.photos || []).length);
+    }
+
+    function openCookingMode(recipe) {
+        cookingRecipeId = recipe.id;
+        try {
+            sessionStorage.setItem(COOKING_NOW_KEY, recipe.id);
+        } catch { /* it just won't reopen after a reload */ }
+
+        const ingredients = toCookingLines(recipe.ingredients);
+        const steps = toCookingSteps(recipe.instructions);
+        const progress = readCookingProgress()[recipe.id];
+        const done = progress ? progress.done : [];
+
+        document.getElementById('cooking-title').textContent = recipe.title;
+        document.getElementById('cooking-servings').textContent = recipe.servings ? `Serves ${recipe.servings}` : '';
+        renderCookingList(elements.cookingIngredients, 'ingredient', ingredients, done);
+        renderCookingList(elements.cookingSteps, 'step', steps, done);
+
+        // Cookbook recipes may only have photos of the page
+        const photos = ingredients.length && steps.length ? [] : (recipe.photos || []);
+        document.getElementById('cooking-photos').innerHTML = photos.map(photo =>
+            `<img src="${escapeHtml(getPhotoUrl(photo))}" alt="Photo of the recipe">`).join('');
+
+        document.getElementById('cooking-notes').hidden = !recipe.notes;
+        document.getElementById('cooking-notes-text').textContent = recipe.notes || '';
+
+        elements.cookingMode.classList.toggle('no-ingredients', ingredients.length === 0);
+        elements.cookingMode.classList.toggle('no-steps', steps.length === 0 && photos.length === 0 && !recipe.notes);
+        showCookingTab(ingredients.length === 0 || done.some(value => value.startsWith('step:')) ? 'steps' : 'ingredients');
+        setCookingTextSize(parseInt(localStorage.getItem(COOKING_SIZE_KEY) || '1', 10) || 0);
+
+        if (!elements.cookingMode.open) elements.cookingMode.showModal();
+        elements.cookingMode.querySelectorAll('.cooking-column').forEach(column => { column.scrollTop = 0; });
+        const next = updateCookingProgress();
+        if (next && done.length > 0) next.closest('.cooking-item').scrollIntoView({ block: 'center' });
+        keepScreenOn();
+    }
+
+    // Reopen cooking mode if the page reloaded (e.g. for an update) in the middle of cooking
+    function resumeCookingMode() {
+        let recipeId = null;
+        try {
+            recipeId = sessionStorage.getItem(COOKING_NOW_KEY);
+        } catch { /* nothing to resume */ }
+        if (!recipeId) return;
+
+        const ready = getRecipeById(recipeId) ? Promise.resolve() : cloudReady;
+        ready.then(() => {
+            const recipe = getRecipeById(recipeId);
+            if (!recipe) {
+                sessionStorage.removeItem(COOKING_NOW_KEY);
+                return;
+            }
+            if (!new URLSearchParams(window.location.search).has('recipe')) openViewModal(recipeId);
+            openCookingMode(recipe);
+        });
+    }
+
+    function setupCookingMode() {
+        const dialog = elements.cookingMode;
+
+        document.getElementById('btn-start-cooking').addEventListener('click', () => {
+            if (currentViewingRecipe) openCookingMode(currentViewingRecipe);
+        });
+        document.getElementById('cooking-close').addEventListener('click', () => dialog.close());
+        dialog.addEventListener('close', () => {
+            sessionStorage.removeItem(COOKING_NOW_KEY);
+            if (cookingWakeLock) cookingWakeLock.release();
+            cookingWakeLock = null;
+        });
+
+        dialog.addEventListener('change', (e) => {
+            saveCookingProgress();
+            const next = updateCookingProgress();
+            if (next && e.target.checked && elements.cookingSteps.contains(e.target)) {
+                next.closest('.cooking-item').scrollIntoView({ block: 'center', behavior: 'smooth' });
+            }
+        });
+        document.getElementById('cooking-reset').addEventListener('click', () => {
+            dialog.querySelectorAll('input:checked').forEach(input => { input.checked = false; });
+            saveCookingProgress();
+            updateCookingProgress();
+        });
+
+        const changeSize = (by) => setCookingTextSize(parseInt(dialog.dataset.textSize, 10) + by);
+        document.getElementById('cooking-text-smaller').addEventListener('click', () => changeSize(-1));
+        document.getElementById('cooking-text-larger').addEventListener('click', () => changeSize(1));
+        dialog.querySelectorAll('[data-cooking-tab]').forEach(btn => {
+            btn.addEventListener('click', () => showCookingTab(btn.dataset.cookingTab));
+        });
+
+        // The browser turns the screen lock off when the app is in the background
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && dialog.open) keepScreenOn();
+        });
     }
 
     function closeModal(modal) {
@@ -3381,9 +3620,9 @@
      * @param {string} photoUrl - Firebase Storage URL or data URL
      * @returns {string} - URL for display
      */
-    function getPhotoUrl(photoUrl) {
-        // Both data URLs and Firebase Storage URLs can be used directly
-        return photoUrl;
+    // Older recipes store photos as objects, newer ones as plain URLs
+    function getPhotoUrl(photo) {
+        return photo && typeof photo === 'object' ? (photo.dataUrl || photo.storageUrl || '') : photo;
     }
 
     function processCookbookPhoto() {
@@ -4952,6 +5191,8 @@
         // Keyboard shortcuts
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
+                // Cooking mode closes itself and returns to the recipe
+                if (elements.cookingMode.open) return;
                 // Exit bulk select mode first
                 if (bulkSelectMode) {
                     exitBulkSelectMode();
@@ -5807,6 +6048,7 @@
         try { loadViewModePreference(); } catch (e) { console.error('loadViewModePreference error:', e); }
         try { checkUrlParams(); } catch (e) { console.error('checkUrlParams error:', e); }
         try { checkClippedRecipe(); } catch (e) { console.error('checkClippedRecipe error:', e); }
+        try { setupCookingMode(); resumeCookingMode(); } catch (e) { console.error('cooking mode error:', e); }
         try { handleSharedFiles(); } catch (e) { console.error('handleSharedFiles error:', e); }
         try { registerServiceWorker(); } catch (e) { console.error('registerServiceWorker error:', e); }
 

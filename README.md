@@ -49,6 +49,10 @@ Then open `http://localhost:8000`
 3. Add tags to help organize (click suggestions or type your own)
 4. Click **Save Recipe**
 
+### Cooking Mode
+
+Open a recipe and click **Start cooking** for a full-screen view that keeps the screen on, with larger text and ingredients and steps you can tick off. Ticks are kept on that device for 12 hours.
+
 ### Using the Bookmarklet
 
 1. Drag the **Save Recipe** button at the top of the app to your bookmarks bar

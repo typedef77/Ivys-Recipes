@@ -728,6 +728,7 @@
 
                     <div class="view-meta" id="view-meta"></div>
                     <div class="view-tags" id="view-tags"></div>
+                    <button type="button" id="btn-start-cooking" class="btn btn-primary btn-start-cooking">Start cooking</button>
 
                     <div class="view-recipe-columns">
                         <div class="view-section view-column-left" id="view-ingredients-section">
@@ -857,6 +858,42 @@ https://cooking.nytimes.com/..."></textarea>
                 </div>
             </div>
         </div>
+
+        <!-- Cooking Mode -->
+        <dialog id="cooking-mode" class="cooking-mode" aria-labelledby="cooking-title">
+            <header class="cooking-header">
+                <div class="cooking-heading">
+                    <h2 id="cooking-title"></h2>
+                    <p id="cooking-screen-status" role="status"></p>
+                </div>
+                <div class="cooking-controls">
+                    <button type="button" id="cooking-text-smaller" class="btn btn-secondary btn-sm" aria-label="Smaller text">A&minus;</button>
+                    <button type="button" id="cooking-text-larger" class="btn btn-secondary btn-sm" aria-label="Larger text">A+</button>
+                    <button type="button" id="cooking-reset" class="btn btn-secondary btn-sm">Untick all</button>
+                    <button type="button" id="cooking-close" class="btn btn-primary btn-sm">Done</button>
+                </div>
+            </header>
+            <div class="cooking-tabs">
+                <button type="button" data-cooking-tab="ingredients">Ingredients</button>
+                <button type="button" data-cooking-tab="steps">Steps</button>
+            </div>
+            <div class="cooking-columns">
+                <section class="cooking-column cooking-column-ingredients">
+                    <h3>Ingredients <span id="cooking-ingredients-count"></span></h3>
+                    <p id="cooking-servings" class="cooking-servings"></p>
+                    <div id="cooking-ingredients"></div>
+                </section>
+                <section class="cooking-column cooking-column-steps">
+                    <h3>Steps <span id="cooking-steps-count"></span></h3>
+                    <div id="cooking-steps"></div>
+                    <div id="cooking-photos" class="cooking-photos"></div>
+                    <div id="cooking-notes">
+                        <h3>Notes</h3>
+                        <p id="cooking-notes-text" class="cooking-notes-text"></p>
+                    </div>
+                </section>
+            </div>
+        </dialog>
 
         <!-- Photo Lightbox -->
         <div id="photo-lightbox" class="photo-lightbox" hidden>

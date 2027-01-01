@@ -3258,3 +3258,201 @@ h1, h2, h3, h4 {
         font-size: 1.125rem;
     }
 }
+
+/* Cooking Mode */
+.btn-start-cooking {
+    width: 100%;
+    margin-bottom: 1.5rem;
+}
+
+.cooking-mode {
+    --cooking-text: 1.25rem;
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    max-height: none;
+    border: none;
+    background: var(--color-background);
+    color: var(--color-text);
+}
+
+.cooking-mode[open] {
+    display: flex;
+    flex-direction: column;
+}
+
+.cooking-mode[data-text-size="0"] { --cooking-text: 1.0625rem; }
+.cooking-mode[data-text-size="2"] { --cooking-text: 1.5rem; }
+.cooking-mode[data-text-size="3"] { --cooking-text: 1.875rem; }
+
+.cooking-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 1rem;
+    padding: 0.75rem 1.25rem;
+    background: var(--color-surface);
+    border-bottom: 1px solid var(--color-border);
+}
+
+.cooking-heading h2 {
+    font-size: 1.25rem;
+    color: var(--color-secondary);
+}
+
+.cooking-heading p,
+.cooking-servings {
+    font-size: 0.8125rem;
+    color: var(--color-text-light);
+}
+
+.cooking-controls {
+    display: flex;
+    gap: 0.5rem;
+}
+
+.cooking-controls .btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.cooking-tabs {
+    display: none;
+}
+
+.cooking-columns {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(260px, 2fr) 3fr;
+}
+
+.cooking-column {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 1.25rem;
+}
+
+.cooking-column-steps {
+    border-left: 1px solid var(--color-border);
+}
+
+.cooking-column h3 {
+    color: var(--color-secondary);
+}
+
+.cooking-column h3 span {
+    font-family: 'Inter', sans-serif;
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: var(--color-text-light);
+}
+
+.cooking-column h4 {
+    margin: 1rem 0 0.25rem;
+    font-size: var(--cooking-text);
+}
+
+.cooking-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.875rem;
+    padding: 0.75rem;
+    border-left: 4px solid transparent;
+    border-radius: var(--radius-sm);
+    font-size: var(--cooking-text);
+    line-height: 1.5;
+    cursor: pointer;
+}
+
+.cooking-item input {
+    flex-shrink: 0;
+    width: 1.5rem;
+    height: 1.5rem;
+    margin-top: calc((var(--cooking-text) * 1.5 - 1.5rem) / 2);
+    accent-color: var(--color-accent-dark);
+}
+
+.cooking-item span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.cooking-item.current {
+    background: var(--color-surface);
+    border-left-color: var(--color-accent);
+    box-shadow: var(--shadow-sm);
+}
+
+.cooking-item input:checked + span {
+    color: var(--color-text-light);
+    text-decoration: line-through;
+    opacity: 0.65;
+}
+
+.cooking-photos img {
+    width: 100%;
+    margin-top: 1rem;
+    border-radius: var(--radius-sm);
+}
+
+#cooking-notes {
+    margin-top: 1.5rem;
+}
+
+.cooking-notes-text {
+    font-size: var(--cooking-text);
+    white-space: pre-wrap;
+}
+
+/* Only one list to show */
+.cooking-mode.no-ingredients .cooking-columns,
+.cooking-mode.no-steps .cooking-columns {
+    grid-template-columns: 1fr;
+}
+
+.cooking-mode.no-ingredients .cooking-column-ingredients,
+.cooking-mode.no-steps .cooking-column-steps,
+.cooking-mode.no-ingredients .cooking-tabs,
+.cooking-mode.no-steps .cooking-tabs {
+    display: none;
+}
+
+@media (max-width: 767px) {
+    .cooking-tabs {
+        display: flex;
+        background: var(--color-surface);
+        border-bottom: 1px solid var(--color-border);
+    }
+
+    .cooking-tabs button {
+        flex: 1;
+        padding: 0.875rem;
+        font: inherit;
+        font-weight: 600;
+        color: var(--color-text-light);
+        background: none;
+        border: none;
+        border-bottom: 3px solid transparent;
+        cursor: pointer;
+    }
+
+    .cooking-tabs button[aria-pressed="true"] {
+        color: var(--color-primary);
+        border-bottom-color: var(--color-primary);
+    }
+
+    .cooking-columns {
+        grid-template-columns: 1fr;
+    }
+
+    .cooking-column-steps {
+        border-left: none;
+    }
+
+    .cooking-mode[data-tab="ingredients"]:not(.no-ingredients):not(.no-steps) .cooking-column-steps,
+    .cooking-mode[data-tab="steps"]:not(.no-ingredients):not(.no-steps) .cooking-column-ingredients {
+        display: none;
+    }
+}
