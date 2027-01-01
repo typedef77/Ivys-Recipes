@@ -18,6 +18,7 @@
     <!-- Firebase SDK -->
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 </head>
 <body>
     <!-- Auth Overlay -->
@@ -38,13 +39,18 @@
                 </div>
             </div>
 
-            <div id="auth-password-section" class="auth-section" hidden>
-                <p class="auth-question">Enter your password:</p>
-                <div class="auth-password-form">
-                    <input type="password" id="auth-password" class="auth-password-input" placeholder="Password...">
-                    <button id="auth-submit-password" class="btn btn-primary">Enter</button>
+            <div id="auth-sign-in-section" class="auth-section" hidden>
+                <p class="auth-question">Sign in</p>
+                <form id="auth-sign-in-form" class="auth-sign-in-form">
+                    <input type="email" id="auth-email" class="auth-password-input" placeholder="Email" aria-label="Email" autocomplete="username" required>
+                    <input type="password" id="auth-password" class="auth-password-input" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
+                    <button type="submit" id="auth-submit-password" class="btn btn-primary">Sign in</button>
+                </form>
+                <p id="auth-sign-in-message" class="auth-sign-in-message" role="status" hidden></p>
+                <div class="auth-links">
+                    <button type="button" id="auth-forgot">Forgot password?</button>
+                    <button type="button" id="auth-cancel">Not now</button>
                 </div>
-                <p id="auth-password-error" class="auth-error" hidden>That's not right. Try again!</p>
             </div>
 
             <div id="auth-not-ivy-section" class="auth-section" hidden>

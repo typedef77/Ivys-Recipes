@@ -22,6 +22,7 @@
     // Initialize Firebase
     let firebaseApp = null;
     let database = null;
+    let auth = null;
     let useCloud = false;
 
     function initFirebase() {
@@ -29,6 +30,9 @@
             if (typeof firebase !== 'undefined') {
                 firebaseApp = firebase.initializeApp(firebaseConfig);
                 database = firebase.database();
+                if (firebase.auth) {
+                    auth = firebase.auth(); // without it you can still read, just not sign in
+                }
                 useCloud = true;
                 console.log('Firebase initialized successfully');
                 return true;
@@ -48,10 +52,13 @@
     const MEAL_PLANS_KEY = 'ivys_meal_plans';
     const AUTH_KEY = 'ivys_auth';
     const SUGGESTED_FOLDER_NAME = 'Suggested Recipes';
-    const IVY_PASSWORD = 'Ilikeivysrecipes1!';
 
     // User state
+    //
+    // isIvy only decides which buttons to show. What someone may actually change is decided
+    // by the database rules (see FIREBASE_SETUP.md), based on the account they're signed in to.
     let isIvy = false;
+    let signedIn = false;
 
     function checkAuth() {
         const authData = localStorage.getItem(AUTH_KEY);
@@ -70,10 +77,6 @@
     function setAuth(isIvyUser) {
         isIvy = isIvyUser;
         localStorage.setItem(AUTH_KEY, JSON.stringify({ isIvy: isIvyUser, timestamp: Date.now() }));
-    }
-
-    function getIsIvy() {
-        return isIvy;
     }
 
     // ---- Saving and cloud sync ----
@@ -99,10 +102,32 @@
     }
 
     const collections = {
-        recipes: createCollection('recipes', STORAGE_KEY),
+        recipes: createCollection('recipes', STORAGE_KEY, normalizeRecipe),
         folders: createCollection('folders', FOLDERS_KEY),
         mealPlans: createCollection('mealPlans', MEAL_PLANS_KEY, normalizeMealPlan)
     };
+
+    // Visitors can send suggestions, so don't rely on every field having the right type
+    function normalizeRecipe(recipe) {
+        const result = { ...recipe };
+        ['title', 'image', 'servings', 'prepTime', 'cookTime', 'ingredients', 'instructions',
+            'notes', 'source', 'url', 'suggestedBy'].forEach(field => {
+            const value = result[field];
+            if (typeof value === 'number') result[field] = String(value);
+            else if (value && typeof value !== 'string') result[field] = '';
+        });
+        // The database refuses recipes without these
+        if (!result.title) result.title = 'Untitled Recipe';
+        if (!result.createdAt) result.createdAt = result.updatedAt || '2000-01-01T00:00:00.000Z';
+        ['tags', 'folders', 'photos'].forEach(field => {
+            if (result[field] && !Array.isArray(result[field])) result[field] = [];
+        });
+        ['tags', 'folders'].forEach(field => {
+            if (result[field]) result[field] = result[field].filter(value => typeof value === 'string');
+        });
+        if (result.photos) result.photos = result.photos.filter(Boolean);
+        return result;
+    }
 
     let cloudConnected = false;
     let uploadsInProgress = 0;
@@ -150,7 +175,8 @@
             const prefix = `${PENDING_PREFIX}${collection.name}:`;
             Object.keys(localStorage).filter(key => key.startsWith(prefix)).forEach(key => {
                 try {
-                    collection.pending[key.slice(prefix.length)] = JSON.parse(localStorage.getItem(key));
+                    const item = JSON.parse(localStorage.getItem(key));
+                    collection.pending[key.slice(prefix.length)] = item && collection.normalize(item);
                 } catch (e) {
                     console.error('Skipping unreadable pending change:', key, e);
                 }
@@ -230,6 +256,9 @@
             })
             .then(() => true, error => {
                 console.error(`Error saving ${collection.name} to cloud:`, error);
+                if (/permission.denied/i.test(`${error.code} ${error.message}`)) {
+                    setTimeout(() => handleRefusedChange(collection), 0); // after the "saved on this device" message
+                }
                 return false;
             })
             .finally(() => {
@@ -245,16 +274,27 @@
         ]);
     }
 
+    function handleRefusedChange(collection) {
+        if (!isIvy) return;
+        if (signedIn) {
+            showToast("This account isn't allowed to change recipes. Check the database rules.");
+        } else if (collection === collections.mealPlans) {
+            showToast('Not saved to the cloud. Sign in from the menu to sync your changes.');
+        } else {
+            showSignIn('Please sign in so your changes can be saved.');
+        }
+    }
+
     function receiveFromCloud(collection, data) {
         const before = getItems(collection);
         const firstLoad = !collection.loaded;
         const cloudItems = Object.entries(data || {})
             .filter(([, item]) => item)
-            .map(([key, item]) => ({ ...item, id: item.id || key }));
+            .map(([key, item]) => ({ ...item, id: key }));
 
         // An empty cloud while this device has recipes means the cloud copy was lost or
         // never filled: restore it rather than wiping this device too
-        if (firstLoad && collection === collections.recipes && cloudItems.length === 0) {
+        if (firstLoad && isIvy && collection === collections.recipes && cloudItems.length === 0) {
             before.filter(item => !(item.id in collection.pending))
                 .forEach(item => setPending(collection, item.id, item));
         }
@@ -1719,11 +1759,13 @@
         const overlayButtons = `
             ${checkboxHtml}
             <div class="card-overlay-buttons">
+                ${canEdit ? `
                 <button class="card-btn card-btn-favorite ${isFavorite}" data-action="favorite" title="Favorite">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="${recipe.favorite ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2">
                         <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
                     </svg>
                 </button>
+                ` : ''}
                 ${canEdit ? `
                 <div class="card-menu-container">
                     <button class="card-btn card-btn-menu" data-action="toggle-menu" title="More options">
@@ -2010,6 +2052,7 @@
     }
 
     function toggleFavorite(id) {
+        if (!isIvy) return;
         const recipes = getRecipes();
         const recipe = recipes.find(r => r.id === id);
         if (recipe) {
@@ -2269,7 +2312,7 @@
             isCookbookMode = true;
             elements.recipePhotosSection.hidden = false;
             elements.recipePhotosPreview.innerHTML = photos.map(p =>
-                `<img src="${p}" alt="Recipe photo">`
+                `<img src="${escapeHtml(getPhotoUrl(p))}" alt="Recipe photo">`
             ).join('');
             elements.ingredientsOptional.hidden = false;
             elements.instructionsOptional.hidden = false;
@@ -2341,7 +2384,7 @@
             // Photos may be objects with dataUrl property or plain URLs (for backward compatibility)
             elements.viewPhotosGallery.innerHTML = photos.map((p, i) => {
                 const photoUrl = typeof p === 'object' ? (p.dataUrl || p.storageUrl) : p;
-                return `<div class="view-photo-item" data-index="${i}"><img src="${photoUrl}" alt="Recipe photo ${i + 1}"></div>`;
+                return `<div class="view-photo-item" data-index="${i}"><img src="${escapeHtml(photoUrl)}" alt="Recipe photo ${i + 1}"></div>`;
             }).join('');
         } else {
             elements.viewPhotosSection.hidden = true;
@@ -2389,7 +2432,7 @@
         const sourceSection = document.getElementById('view-source-section');
         // Use url field, or fallback to source if it's a URL (backward compatibility)
         const recipeUrl = recipe.url || (recipe.source && recipe.source.startsWith('http') ? recipe.source : '');
-        if (recipeUrl) {
+        if (/^https?:\/\//i.test(recipeUrl)) {
             document.getElementById('view-source').href = recipeUrl;
             sourceSection.hidden = false;
         } else {
@@ -3268,9 +3311,14 @@
 
     function escapeHtml(text) {
         if (!text) return '';
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        // Quotes matter too: this is also used inside HTML attributes
+        const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+        return String(text).replace(/[&<>"']/g, char => entities[char]);
+    }
+
+    // A background-image value that is safe to put inside a style="..." attribute
+    function cssImage(url) {
+        return escapeHtml(`url(${JSON.stringify(String(url))})`);
     }
 
     function capitalizeTag(tag) {
@@ -3296,11 +3344,14 @@
         }).join(' ');
     }
 
+    let toastTimer = null;
+
     function showToast(message) {
         elements.toastMessage.textContent = message;
         elements.toast.hidden = false;
 
-        setTimeout(() => {
+        clearTimeout(toastTimer); // so an earlier message can't hide this one early
+        toastTimer = setTimeout(() => {
             elements.toast.hidden = true;
         }, 3000);
     }
@@ -5142,7 +5193,7 @@
             editPhotosPreview.innerHTML = allPhotos.map((photo, index) => {
                 const photoUrl = photo.dataUrl || photo.storageUrl || photo;
                 return `
-                    <div class="edit-photo-item" style="background-image: url('${photoUrl}')" data-index="${index}">
+                    <div class="edit-photo-item" style="background-image: ${cssImage(photoUrl)}" data-index="${index}">
                         <button type="button" class="remove-photo" data-index="${index}">&times;</button>
                     </div>
                 `;
@@ -5746,95 +5797,156 @@
         }
     }
 
-    function handleLogout() {
-        // Clear auth data
+    function showAuthSection(name) {
+        ['question', 'sign-in', 'not-ivy'].forEach(section => {
+            document.getElementById(`auth-${section}-section`).hidden = section !== name;
+        });
+        document.getElementById('auth-password').value = '';
+        showSignInMessage('');
+    }
+
+    function showSignInMessage(message, isError = false) {
+        const element = document.getElementById('auth-sign-in-message');
+        element.textContent = message;
+        element.hidden = !message;
+        element.classList.toggle('auth-error', isError);
+    }
+
+    function showSignIn(message = '') {
+        if (!document.getElementById('auth-overlay').hidden) return;
+        showAuthSection('sign-in');
+        showSignInMessage(message);
+        showAuthOverlay();
+        document.getElementById('auth-email').focus();
+    }
+
+    async function handleLogout() {
+        // This device was in Ivy mode from before there were accounts
+        if (isIvy && !signedIn) {
+            showSignIn();
+            return;
+        }
+
+        const wasSignedIn = signedIn;
         localStorage.removeItem(AUTH_KEY);
         isIvy = false;
-
-        // Reset auth overlay to initial state
-        const questionSection = document.getElementById('auth-question-section');
-        const passwordSection = document.getElementById('auth-password-section');
-        const notIvySection = document.getElementById('auth-not-ivy-section');
-        const passwordInput = document.getElementById('auth-password');
-        const passwordError = document.getElementById('auth-password-error');
-
-        if (questionSection) questionSection.hidden = false;
-        if (passwordSection) passwordSection.hidden = true;
-        if (notIvySection) notIvySection.hidden = true;
-        if (passwordInput) passwordInput.value = '';
-        if (passwordError) passwordError.hidden = true;
-
-        // Show auth overlay
+        signedIn = false;
+        if (wasSignedIn) {
+            try {
+                await auth.signOut();
+            } catch (e) {
+                console.error('Error signing out:', e);
+            }
+        }
+        updateUIForAuth();
+        showAuthSection('question');
         showAuthOverlay();
-        showToast('Logged out successfully');
+        if (wasSignedIn) showToast('Logged out successfully');
+    }
+
+    function signInErrorMessage(error) {
+        switch (error.code) {
+            case 'auth/operation-not-allowed':
+            case 'auth/configuration-not-found':
+                return "Signing in hasn't been set up yet. See FIREBASE_SETUP.md.";
+            case 'auth/network-request-failed':
+                return "Can't connect. Check your internet and try again.";
+            case 'auth/too-many-requests':
+                return 'Too many tries. Wait a few minutes, or reset your password.';
+            case 'auth/invalid-email':
+                return "That doesn't look like an email address.";
+            case 'auth/wrong-password':
+            case 'auth/user-not-found':
+            case 'auth/invalid-credential':
+            case 'auth/invalid-login-credentials':
+                return "That's not right. Try again!";
+            default:
+                return `Couldn't sign in (${error.code || error.message}).`;
+        }
+    }
+
+    function startAuth() {
+        if (!auth) return;
+        auth.onAuthStateChanged((user) => {
+            signedIn = Boolean(user);
+            if (!signedIn) {
+                updateUIForAuth();
+                return;
+            }
+            setAuth(true);
+            hideAuthOverlay();
+            updateUIForAuth();
+            renderFolders();
+            renderMealPlans();
+            // Send anything that was refused or queued before signing in
+            Object.values(collections).forEach(pushPending);
+        });
     }
 
     function setupAuthOverlay() {
-        const overlay = document.getElementById('auth-overlay');
-        if (!overlay) return;
-
-        const yesBtn = document.getElementById('auth-yes');
-        const noBtn = document.getElementById('auth-no');
-        const passwordSection = document.getElementById('auth-password-section');
-        const questionSection = document.getElementById('auth-question-section');
-        const notIvySection = document.getElementById('auth-not-ivy-section');
+        const emailInput = document.getElementById('auth-email');
         const passwordInput = document.getElementById('auth-password');
-        const submitPasswordBtn = document.getElementById('auth-submit-password');
-        const continueBtn = document.getElementById('auth-continue');
-        const passwordError = document.getElementById('auth-password-error');
+        const submitBtn = document.getElementById('auth-submit-password');
 
-        if (yesBtn) {
-            yesBtn.addEventListener('click', () => {
-                questionSection.hidden = true;
-                passwordSection.hidden = false;
+        document.getElementById('auth-yes').addEventListener('click', () => {
+            showAuthSection('sign-in');
+            emailInput.focus();
+        });
+        document.getElementById('auth-no').addEventListener('click', () => showAuthSection('not-ivy'));
+
+        document.getElementById('auth-sign-in-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (!auth) {
+                showSignInMessage("Can't connect. Check your internet, then reload the page.", true);
+                return;
+            }
+            submitBtn.disabled = true;
+            showSignInMessage('');
+            try {
+                await auth.signInWithEmailAndPassword(emailInput.value.trim(), passwordInput.value);
+                passwordInput.value = '';
+                showToast('hi bh (:');
+                // Check for new suggestions after a brief delay
+                setTimeout(checkForNewSuggestions, 500);
+            } catch (error) {
+                showSignInMessage(signInErrorMessage(error), true);
+                passwordInput.value = '';
                 passwordInput.focus();
-            });
-        }
+            } finally {
+                submitBtn.disabled = false;
+            }
+        });
 
-        if (noBtn) {
-            noBtn.addEventListener('click', () => {
-                questionSection.hidden = true;
-                notIvySection.hidden = false;
-            });
-        }
-
-        if (submitPasswordBtn) {
-            submitPasswordBtn.addEventListener('click', () => {
-                const password = passwordInput.value;
-                if (password === IVY_PASSWORD) {
-                    setAuth(true);
-                    hideAuthOverlay();
-                    updateUIForAuth();
-                    renderFolders();
-                    renderMealPlans();
-                    showToast('hi bh (:');
-                    // Check for new suggestions after a brief delay
-                    setTimeout(checkForNewSuggestions, 500);
-                } else {
-                    passwordError.hidden = false;
-                    passwordInput.value = '';
-                    passwordInput.focus();
+        document.getElementById('auth-forgot').addEventListener('click', async () => {
+            const email = emailInput.value.trim();
+            if (!email || !auth) {
+                showSignInMessage('Type your email address above first.', true);
+                emailInput.focus();
+                return;
+            }
+            try {
+                await auth.sendPasswordResetEmail(email);
+            } catch (error) {
+                if (error.code !== 'auth/user-not-found') {
+                    showSignInMessage(signInErrorMessage(error), true);
+                    return;
                 }
-            });
-        }
+            }
+            showSignInMessage('If that address has an account, a reset email is on its way.');
+        });
 
-        if (passwordInput) {
-            passwordInput.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    submitPasswordBtn.click();
-                }
-            });
-        }
+        document.getElementById('auth-cancel').addEventListener('click', () => {
+            if (localStorage.getItem(AUTH_KEY)) hideAuthOverlay();
+            else showAuthSection('question');
+        });
 
-        if (continueBtn) {
-            continueBtn.addEventListener('click', () => {
-                setAuth(false);
-                hideAuthOverlay();
-                updateUIForAuth();
-                renderFolders();
-                // Non-Ivy users don't get a toast, the message is shown in the auth overlay
-            });
-        }
+        document.getElementById('auth-continue').addEventListener('click', () => {
+            setAuth(false);
+            hideAuthOverlay();
+            updateUIForAuth();
+            renderFolders();
+            // Non-Ivy users don't get a toast, the message is shown in the auth overlay
+        });
     }
 
     function updateUIForAuth() {
@@ -5844,6 +5956,10 @@
         const addMealPlanBtn = document.getElementById('btn-add-meal-plan');
         const bulkSelectBtn = document.getElementById('btn-bulk-select');
         const mealPlanActions = document.getElementById('meal-plan-actions');
+
+        // Visitors can suggest one recipe at a time, but not import whole lists
+        elements.btnImport.hidden = !isIvy;
+        elements.btnBulkImport.hidden = !isIvy;
 
         if (!isIvy) {
             // Change "Add Recipe" to "Suggest Recipe" for non-Ivy users
@@ -5897,7 +6013,7 @@
         // Update logout button text
         const logoutText = document.getElementById('logout-text');
         if (logoutText) {
-            logoutText.textContent = isIvy ? 'Log Out (Ivy)' : 'Switch User';
+            logoutText.textContent = signedIn ? 'Log Out (Ivy)' : isIvy ? 'Sign In' : 'Switch User';
         }
 
         // Re-render recipes to update action buttons
@@ -5950,7 +6066,7 @@
         card.dataset.id = recipe.id;
 
         const imageHtml = recipe.image
-            ? `<div class="suggestion-card-image" style="background-image: url('${recipe.image}')"></div>`
+            ? `<div class="suggestion-card-image" style="background-image: ${cssImage(recipe.image)}"></div>`
             : `<div class="suggestion-card-placeholder">
                 <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1">
                     <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"></path>
@@ -6296,6 +6412,8 @@
         } else {
             try { updateUIForAuth(); } catch (e) { console.error('updateUIForAuth error:', e); }
         }
+
+        try { startAuth(); } catch (e) { console.error('startAuth error:', e); }
     }
 
     // Start the app

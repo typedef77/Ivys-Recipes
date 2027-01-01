@@ -3091,14 +3091,31 @@ h1, h2, h3, h4 {
     padding: 0.875rem 1.5rem;
 }
 
-.auth-password-form {
+.auth-sign-in-form {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
+    flex-direction: column;
+    gap: 0.75rem;
     margin-bottom: 1rem;
-    width: 100%;
-    max-width: 100%;
-    box-sizing: border-box;
+}
+
+.auth-sign-in-message {
+    margin-bottom: 1rem;
+    font-size: 0.875rem;
+}
+
+.auth-links {
+    display: flex;
+    justify-content: space-between;
+}
+
+.auth-links button {
+    padding: 0.5rem;
+    font: inherit;
+    font-size: 0.875rem;
+    color: var(--color-primary);
+    background: none;
+    border: none;
+    cursor: pointer;
 }
 
 .auth-password-input {
