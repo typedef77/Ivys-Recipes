@@ -1,8 +1,9 @@
 // Ivy's Recipes - Service Worker
-// Uses stale-while-revalidate for app files to ensure updates are always fetched
-const CACHE_NAME = 'ivys-recipes-v41';
+// App files always come from the network when there is one, so the page, script and styles
+// belong to the same version. The cached copies are for when you're offline.
+const CACHE_NAME = 'ivys-recipes-v42';
 
-// Core app files that should use stale-while-revalidate strategy
+// Core app files: network first, cached copy when offline
 const APP_FILES = [
     './',
     './index.html',
@@ -22,7 +23,11 @@ self.addEventListener('install', (event) => {
         caches.open(CACHE_NAME)
             .then((cache) => {
                 console.log('Caching app assets');
-                return cache.addAll([...APP_FILES, ...STATIC_ASSETS]);
+                // 'reload' skips the browser's own cache, which may still hold the previous version
+                return Promise.all([
+                    cache.addAll(APP_FILES.map(file => new Request(file, { cache: 'reload' }))),
+                    cache.addAll(STATIC_ASSETS).catch(error => console.warn('Fonts not cached:', error))
+                ]);
             })
             .then(() => self.skipWaiting()) // Immediately activate new SW
     );
@@ -82,37 +87,36 @@ self.addEventListener('fetch', (event) => {
 
     // Use different strategies based on request type
     if (isAppFile(url) && !isExternal) {
-        // STALE-WHILE-REVALIDATE for app files
-        // Serve from cache immediately, but ALWAYS fetch update in background
-        event.respondWith(staleWhileRevalidate(event.request));
+        event.respondWith(networkFirst(event, url));
     } else {
         // CACHE-FIRST for fonts and other static assets
         event.respondWith(cacheFirst(event.request));
     }
 });
 
-// Stale-while-revalidate: Return cached version immediately, fetch update in background
-async function staleWhileRevalidate(request) {
+// How long to wait for a slow connection before showing the cached copy
+const NETWORK_TIMEOUT_MS = 4000;
+
+async function networkFirst(event, url) {
     const cache = await caches.open(CACHE_NAME);
-    const cachedResponse = await cache.match(request);
+    const cacheKey = url.origin + url.pathname; // the same page with or without ?recipe=...
 
-    // Always fetch from network to get latest version
-    const fetchPromise = fetch(request).then((networkResponse) => {
-        if (networkResponse && networkResponse.status === 200) {
-            // Update cache with new version
-            cache.put(request, networkResponse.clone());
-
-            // Notify all clients that an update is available
-            notifyClientsOfUpdate();
+    // 'no-cache' makes the browser check with the server instead of trusting its own copy
+    const fromNetwork = fetch(url.href, { cache: 'no-cache' }).then(async (response) => {
+        if (response.ok) {
+            await cache.put(cacheKey, response.clone());
         }
-        return networkResponse;
-    }).catch(() => {
-        // Network failed, cached version will be used
-        return null;
+        return response;
     });
+    event.waitUntil(fromNetwork.catch(() => {}));
 
-    // Return cached version immediately if available, otherwise wait for network
-    return cachedResponse || fetchPromise;
+    const cached = await cache.match(cacheKey);
+    if (!cached) return fromNetwork;
+
+    return Promise.race([
+        fromNetwork.then(response => (response.ok ? response : cached), () => cached),
+        new Promise(resolve => setTimeout(() => resolve(cached), NETWORK_TIMEOUT_MS))
+    ]);
 }
 
 // Cache-first: Check cache first, fallback to network
@@ -136,14 +140,6 @@ async function cacheFirst(request) {
         }
         return null;
     }
-}
-
-// Notify clients that new content is available
-async function notifyClientsOfUpdate() {
-    const clients = await self.clients.matchAll({ type: 'window' });
-    clients.forEach(client => {
-        client.postMessage({ type: 'CONTENT_UPDATED' });
-    });
 }
 
 // Handle messages from the app
