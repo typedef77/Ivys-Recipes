@@ -1925,6 +1925,8 @@
                     showToast('Folder already exists');
                 }
             }
+        } else if (action === 'toggle-meal-plans') {
+            toggleCardMealPlans(btn);
         } else if (action === 'add-to-day') {
             const planId = btn.dataset.planId;
             const day = btn.dataset.day;
@@ -1946,6 +1948,18 @@
                     showToast('Meal plan with that name already exists');
                 }
             }
+        }
+    }
+
+    function toggleCardMealPlans(header, expand = header.getAttribute('aria-expanded') !== 'true') {
+        header.setAttribute('aria-expanded', String(expand));
+        header.nextElementSibling.hidden = !expand;
+
+        // Keep the taller menu on screen
+        const dropdown = header.closest('.card-dropdown');
+        const rect = dropdown.getBoundingClientRect();
+        if (expand && rect.bottom > window.innerHeight - 8) {
+            dropdown.style.top = Math.max(8, window.innerHeight - rect.height - 8) + 'px';
         }
     }
 
@@ -1983,6 +1997,9 @@
     function closeAllCardMenus() {
         if (openCardMenu && openCardMenu._dropdown) {
             const d = openCardMenu._dropdown;
+            // Meal plans start collapsed each time the menu opens
+            const mealPlanHeader = d.querySelector('.card-meal-plan-header');
+            if (mealPlanHeader) toggleCardMealPlans(mealPlanHeader, false);
             d.hidden = true;
             d.style.position = '';
             d.style.top = '';
@@ -3916,16 +3933,19 @@
         if (mealPlans.length === 0) {
             return `
                 <div class="card-meal-plan-section">
-                    <div class="card-dropdown-item card-meal-plan-header">
+                    <button type="button" class="card-dropdown-item card-meal-plan-header" data-action="toggle-meal-plans" aria-expanded="false">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                             <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
                             <line x1="16" y1="2" x2="16" y2="6"></line>
                             <line x1="8" y1="2" x2="8" y2="6"></line>
                             <line x1="3" y1="10" x2="21" y2="10"></line>
                         </svg>
-                        Add to Meal Plan
-                    </div>
-                    <div class="card-meal-plan-empty">
+                        Add to meal plan
+                        <svg class="card-meal-plan-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <polyline points="6 9 12 15 18 9"></polyline>
+                        </svg>
+                    </button>
+                    <div class="card-meal-plan-body card-meal-plan-empty" hidden>
                         <p>No meal plans yet</p>
                         <button class="card-dropdown-item" data-action="create-meal-plan" data-recipe-id="${recipeId}">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -3941,15 +3961,19 @@
 
         return `
             <div class="card-meal-plan-section">
-                <div class="card-dropdown-item card-meal-plan-header">
+                <button type="button" class="card-dropdown-item card-meal-plan-header" data-action="toggle-meal-plans" aria-expanded="false">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
                         <line x1="16" y1="2" x2="16" y2="6"></line>
                         <line x1="8" y1="2" x2="8" y2="6"></line>
                         <line x1="3" y1="10" x2="21" y2="10"></line>
                     </svg>
-                    Add to Meal Plan
-                </div>
+                    Add to meal plan
+                    <svg class="card-meal-plan-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                </button>
+                <div class="card-meal-plan-body" hidden>
                 ${mealPlans.map(plan => `
                     <div class="card-meal-plan-item">
                         <div class="card-meal-plan-name">${escapeHtml(plan.name)}</div>
@@ -3974,6 +3998,7 @@
                     </svg>
                     New meal plan...
                 </button>
+                </div>
             </div>
         `;
     }
