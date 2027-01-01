@@ -1,7 +1,7 @@
 // Ivy's Recipes - Service Worker
 // App files always come from the network when there is one, so the page, script and styles
 // belong to the same version. The cached copies are for when you're offline.
-const CACHE_NAME = 'ivys-recipes-v42';
+const CACHE_NAME = 'ivys-recipes-v43';
 
 // Core app files: network first, cached copy when offline
 const APP_FILES = [

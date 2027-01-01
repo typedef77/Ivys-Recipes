@@ -299,6 +299,20 @@
                         </div>
                     </div>
                     <div class="content-header-right">
+                        <div id="sort-container" class="time-filter-container">
+                            <button id="btn-sort" class="btn btn-icon" aria-label="Sort recipes" title="Sort recipes">
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <path d="M7 4v16M3 16l4 4 4-4M13 6h8M13 12h6M13 18h4"></path>
+                                </svg>
+                            </button>
+                            <div id="sort-dropdown" class="dropdown-menu time-filter-dropdown" hidden>
+                                <button class="dropdown-item sort-option" data-sort="newest">Newest first</button>
+                                <button class="dropdown-item sort-option" data-sort="oldest">Oldest first</button>
+                                <button class="dropdown-item sort-option" data-sort="name-az">Name A to Z</button>
+                                <button class="dropdown-item sort-option" data-sort="name-za">Name Z to A</button>
+                                <button class="dropdown-item sort-option" data-sort="quickest">Quickest first</button>
+                            </div>
+                        </div>
                         <!-- Time Filter Dropdown -->
                         <div class="time-filter-container">
                             <button id="btn-time-filter" class="btn btn-icon" aria-label="Filter by time" title="Filter by cook time">
@@ -739,6 +753,18 @@
                     <div class="view-recipe-columns">
                         <div class="view-section view-column-left" id="view-ingredients-section">
                             <h3>Ingredients</h3>
+                            <div id="servings-adjuster" class="servings-adjuster" hidden>
+                                <div class="servings-controls">
+                                    <button type="button" id="servings-less" class="servings-step" aria-label="Fewer">&minus;</button>
+                                    <input type="text" id="servings-input" inputmode="decimal" autocomplete="off" maxlength="6" aria-label="How many to make">
+                                    <button type="button" id="servings-more" class="servings-step" aria-label="More">+</button>
+                                    <span id="servings-label"></span>
+                                </div>
+                                <p id="servings-status" class="servings-status" hidden>
+                                    <span id="servings-original"></span>
+                                    <button type="button" id="servings-reset">Reset</button>
+                                </p>
+                            </div>
                             <ul id="view-ingredients" class="ingredients-list"></ul>
                         </div>
 

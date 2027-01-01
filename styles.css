@@ -865,14 +865,24 @@ h1, h2, h3, h4 {
     font-weight: 500;
 }
 
-#btn-time-filter.active {
-    background: var(--color-primary-light);
-    color: var(--color-primary);
+#btn-time-filter.active,
+#btn-sort.active {
+    background: var(--color-primary);
+    color: white;
 }
 
-.time-filter-option.active {
+#btn-time-filter.active .time-filter-label {
+    color: inherit;
+}
+
+.time-filter-option.active,
+.sort-option.active {
     background: var(--color-cream);
     font-weight: 500;
+}
+
+#sort-container[hidden] {
+    display: none;
 }
 
 /* Bulk Actions Bar */
@@ -3560,4 +3570,72 @@ h1, h2, h3, h4 {
     text-align: center;
     font-weight: 500;
     color: var(--color-accent-dark);
+}
+
+/* Servings Adjuster */
+.servings-adjuster {
+    margin-bottom: 0.75rem;
+}
+
+.servings-controls {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.servings-step,
+#servings-input {
+    width: 2.5rem;
+    height: 2.5rem;
+    font: inherit;
+    font-size: 16px; /* Prevent iOS zoom */
+    text-align: center;
+    color: var(--color-text);
+    background: white;
+    border: 1.5px solid var(--color-border);
+    border-radius: var(--radius-md);
+}
+
+.servings-step {
+    font-size: 1.25rem;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.servings-step:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+#servings-input {
+    width: 4rem;
+    font-weight: 600;
+}
+
+#servings-input:focus {
+    outline: none;
+    border-color: var(--color-primary);
+}
+
+.servings-status,
+.ingredient-note {
+    font-size: 0.8125rem;
+    color: var(--color-text-light);
+}
+
+.servings-status {
+    margin-top: 0.5rem;
+}
+
+.servings-status button {
+    font: inherit;
+    color: var(--color-primary);
+    text-decoration: underline;
+    background: none;
+    border: none;
+    cursor: pointer;
+}
+
+.ingredient-note {
+    display: block;
 }
